@@ -220,7 +220,8 @@ static bool exynos8895_g3d_pd_is_on(void)
 {
 	unsigned int val = 0;
 
-	exynos_pmu_read(0x40E4, &val);
+	if (exynos_pmu_read(0x40E4, &val))
+		return cal_pd_status(0xB1380008U) > 0;
 	return (val & 0xFU) == 0xFU;
 }
 #endif
