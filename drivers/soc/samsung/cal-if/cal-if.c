@@ -26,12 +26,23 @@ unsigned int cal_clk_is_enabled(unsigned int id)
 }
 
 
+#if defined(CONFIG_SOC_EXYNOS8895)
+static bool exynos8895_hc_cal_ready(unsigned int idx)
+{
+	if (!exynos8895_hc_override_cal(idx))
+		return false;
+	if ((idx == EXYNOS8895_G3D_ACPM_INDEX ||
+	     idx == EXYNOS8895_G3DM_ACPM_INDEX) &&
+	    !exynos8895_g3d_hardcoded_active())
+		return false;
+	return true;
+}
+#endif
+
 unsigned long cal_dfs_get_max_freq(unsigned int id)
 {
 #if defined(CONFIG_SOC_EXYNOS8895)
-	if (IS_ACPM_VCLK(id) && exynos8895_hc_override_cal(GET_IDX(id)) &&
-	    (GET_IDX(id) != EXYNOS8895_G3D_ACPM_INDEX ||
-	     exynos8895_g3d_hardcoded_active()))
+	if (IS_ACPM_VCLK(id) && exynos8895_hc_cal_ready(GET_IDX(id)))
 		return exynos8895_hc_domain(GET_IDX(id))->policy_max_khz;
 #endif
 	return vclk_get_max_freq(id);
@@ -41,9 +52,7 @@ unsigned long cal_dfs_get_max_freq(unsigned int id)
 unsigned long cal_dfs_get_min_freq(unsigned int id)
 {
 #if defined(CONFIG_SOC_EXYNOS8895)
-	if (IS_ACPM_VCLK(id) && exynos8895_hc_override_cal(GET_IDX(id)) &&
-	    (GET_IDX(id) != EXYNOS8895_G3D_ACPM_INDEX ||
-	     exynos8895_g3d_hardcoded_active()))
+	if (IS_ACPM_VCLK(id) && exynos8895_hc_cal_ready(GET_IDX(id)))
 		return exynos8895_hc_domain(GET_IDX(id))->policy_min_khz;
 #endif
 	return vclk_get_min_freq(id);
@@ -53,9 +62,7 @@ unsigned long cal_dfs_get_min_freq(unsigned int id)
 unsigned int cal_dfs_get_lv_num(unsigned int id)
 {
 #if defined(CONFIG_SOC_EXYNOS8895)
-	if (IS_ACPM_VCLK(id) && exynos8895_hc_override_cal(GET_IDX(id)) &&
-	    (GET_IDX(id) != EXYNOS8895_G3D_ACPM_INDEX ||
-	     exynos8895_g3d_hardcoded_active()))
+	if (IS_ACPM_VCLK(id) && exynos8895_hc_cal_ready(GET_IDX(id)))
 		return exynos8895_hc_domain(GET_IDX(id))->level_count;
 #endif
 	return vclk_get_lv_num(id);
@@ -75,7 +82,7 @@ int cal_dfs_set_rate(unsigned int id, unsigned long rate)
 	if (IS_ACPM_VCLK(id) && GET_IDX(id) == EXYNOS8895_G3D_ACPM_INDEX &&
 	    exynos8895_g3d_hardcoded_active()) {
 		const struct exynos8895_g3d_hardcoded_opp *opp;
-		unsigned long fw_rate, pll_rate, core_rate;
+		unsigned long pll_rate, core_rate;
 		unsigned int pll_id, mux_id;
 
 		opp = exynos8895_g3d_find_opp(rate);
@@ -84,44 +91,21 @@ int cal_dfs_set_rate(unsigned int id, unsigned long rate)
 			return -EINVAL;
 		}
 
-		if (rate >= EXYNOS8895_G3D_FLIGHTLOG_MIN_KHZ)
-			pr_emerg("G3D_FLIGHT CAL_REQ rate=%lu volt=%u pms=%u/%u/%u\n",
-				rate, opp->voltage_uv,
-				opp->pll_m, opp->pll_p, opp->pll_s);
 		exynos8895_g3d_persist_log(
 			EXYNOS8895_G3D_PERSIST_CAL_REQ,
 			(unsigned int)rate, opp->voltage_uv,
 			opp->pll_m,
 			(opp->pll_p << 16) | opp->pll_s, 0);
 
-		ret = exynos8895_g3d_hardcoded_apply();
-		if (ret) {
-			pr_emerg("G3D_FLIGHT FVMAP_FAIL rate=%lu ret=%d\n", rate, ret);
-			exynos8895_g3d_persist_log(
-				EXYNOS8895_G3D_PERSIST_FVMAP_FAIL,
-				(unsigned int)rate, 0, 0, 0, ret);
-			pr_err("G3D hardcoded: SRAM apply failed before %lu kHz (%d)\n", rate, ret);
-			return ret;
-		}
-
-		if (rate >= EXYNOS8895_G3D_FLIGHTLOG_MIN_KHZ)
-			pr_emerg("G3D_FLIGHT FVMAP_OK rate=%lu\n", rate);
-		exynos8895_g3d_persist_log(
-			EXYNOS8895_G3D_PERSIST_FVMAP_OK,
-			(unsigned int)rate, 0, 0, 0, 0);
-
 		/*
-		 * V11 expands the live FVMap itself, so ACPM receives the real
-		 * requested rate and resolves it through the enlarged table.
+		 * FVMap (both dvfs_g3d and dvs_g3dm) is already expanded in
+		 * ACPM SRAM at boot. Do not rewrite live SRAM on every DVFS
+		 * transition: that races ACPM and clobbers voltage margins.
 		 */
-		if (rate >= EXYNOS8895_G3D_FLIGHTLOG_MIN_KHZ)
-			pr_emerg("G3D_FLIGHT ACPM_BEGIN rate=%lu\n", rate);
 		exynos8895_g3d_persist_log(
 			EXYNOS8895_G3D_PERSIST_ACPM_BEGIN,
 			(unsigned int)rate, 0, 0, 0, 0);
 		ret = exynos_acpm_set_rate(EXYNOS8895_G3D_ACPM_INDEX, rate);
-		if (rate >= EXYNOS8895_G3D_FLIGHTLOG_MIN_KHZ)
-			pr_emerg("G3D_FLIGHT ACPM_END rate=%lu ret=%d\n", rate, ret);
 		exynos8895_g3d_persist_log(
 			EXYNOS8895_G3D_PERSIST_ACPM_END,
 			(unsigned int)rate, 0, 0, 0, ret);
@@ -131,32 +115,14 @@ int cal_dfs_set_rate(unsigned int id, unsigned long rate)
 			return ret;
 		}
 
-		fw_rate = exynos_acpm_get_rate(EXYNOS8895_G3D_ACPM_INDEX);
 		pll_id = cmucal_get_id("PLL_G3D");
 		if (pll_id == INVALID_CLK_ID)
 			return -ENODEV;
 		pll_rate = ra_recalc_rate(pll_id) / 1000UL;
-		if (rate >= EXYNOS8895_G3D_FLIGHTLOG_MIN_KHZ)
-			pr_emerg("G3D_FLIGHT PLL_READ req=%lu pll=%lu fw=%lu\n",
-				rate, pll_rate, fw_rate);
 		exynos8895_g3d_persist_log(
 			EXYNOS8895_G3D_PERSIST_PLL,
 			(unsigned int)rate, (unsigned int)pll_rate,
-			(unsigned int)fw_rate, 0, 0);
-
-		pr_info("G3D expanded transition: requested=%lu fw=%lu pll=%lu kHz PMS=%u/%u/%u\n",
-			rate, fw_rate, pll_rate,
-			opp->pll_m, opp->pll_p, opp->pll_s);
-
-		/*
-		 * This Exynos8895 firmware returns 0 from exynos_acpm_get_rate() for
-		 * G3D even after a successful set-rate transaction.  Treat that value
-		 * as diagnostic only.  The authoritative success condition is the
-		 * physical PLL_G3D readback, which comes from the live registers.
-		 */
-		if (fw_rate && fw_rate != rate)
-			pr_warn("G3D expanded: ACPM diagnostic readback requested=%lu fw=%lu\n",
-				rate, fw_rate);
+			0, 0, 0);
 
 		if (pll_rate != rate) {
 			pr_err("G3D hardcoded: physical PLL mismatch logical=%lu actual=%lu kHz\n",
@@ -165,27 +131,24 @@ int cal_dfs_set_rate(unsigned int id, unsigned long rate)
 		}
 
 		/*
-		 * PLL_G3D is not the final clock delivered to the shader core.  The
-		 * G3D path ends at MUX_CLK_G3D_BUSD, whose other parent is the
-		 * temporary switch clock used while the PLL is being changed.  With
-		 * custom FVMap PMS values, explicitly restore BUSD to the now-stable
-		 * PLL parent and verify the delivered core clock, not only PLL_G3D.
+		 * Verify MUX_CLK_G3D_BUSD delivers PLL_G3D to the shader core;
+		 * only touch the mux if ACPM left it on the switch clock.
 		 */
 		mux_id = cmucal_get_id("MUX_CLK_G3D_BUSD");
 		if (mux_id == INVALID_CLK_ID)
 			return -ENODEV;
 
-		ret = ra_set_rate(mux_id, rate * 1000UL);
-		if (ret) {
-			pr_err("G3D hardcoded: failed to restore BUSD mux to %lu kHz (%d)\n",
-			       rate, ret);
-			return ret;
+		core_rate = ra_recalc_rate(mux_id) / 1000UL;
+		if (core_rate != rate) {
+			ret = ra_set_rate(mux_id, rate * 1000UL);
+			if (ret) {
+				pr_err("G3D hardcoded: failed to restore BUSD mux to %lu kHz (%d)\n",
+				       rate, ret);
+				return ret;
+			}
+			core_rate = ra_recalc_rate(mux_id) / 1000UL;
 		}
 
-		core_rate = ra_recalc_rate(mux_id) / 1000UL;
-		if (rate >= EXYNOS8895_G3D_FLIGHTLOG_MIN_KHZ)
-			pr_emerg("G3D_FLIGHT CORE_READ req=%lu pll=%lu core=%lu\n",
-				rate, pll_rate, core_rate);
 		exynos8895_g3d_persist_log(
 			EXYNOS8895_G3D_PERSIST_CORE,
 			(unsigned int)rate, (unsigned int)pll_rate,
@@ -196,15 +159,12 @@ int cal_dfs_set_rate(unsigned int id, unsigned long rate)
 			return -EIO;
 		}
 
-		pr_info("G3D expanded delivered: requested=%lu pll=%lu core=%lu kHz\n",
-			rate, pll_rate, core_rate);
+		pr_debug("G3D expanded delivered: requested=%lu pll=%lu core=%lu kHz\n",
+			 rate, pll_rate, core_rate);
 
 		vclk = cmucal_get_node(id);
 		if (vclk)
 			vclk->vrate = rate;
-		if (rate >= EXYNOS8895_G3D_FLIGHTLOG_MIN_KHZ)
-			pr_emerg("G3D_FLIGHT CAL_DONE rate=%lu pll=%lu core=%lu\n",
-				rate, pll_rate, core_rate);
 		exynos8895_g3d_persist_log(
 			EXYNOS8895_G3D_PERSIST_CAL_DONE,
 			(unsigned int)rate, (unsigned int)pll_rate,
@@ -289,9 +249,7 @@ unsigned long cal_dfs_get_rate(unsigned int id)
 int cal_dfs_get_rate_table(unsigned int id, unsigned long *table)
 {
 #if defined(CONFIG_SOC_EXYNOS8895)
-	if (IS_ACPM_VCLK(id) && exynos8895_hc_override_cal(GET_IDX(id)) &&
-	    (GET_IDX(id) != EXYNOS8895_G3D_ACPM_INDEX ||
-	     exynos8895_g3d_hardcoded_active()))
+	if (IS_ACPM_VCLK(id) && exynos8895_hc_cal_ready(GET_IDX(id)))
 		return exynos8895_hc_fill_rate_table(GET_IDX(id), table);
 #endif
 	return vclk_get_rate_table(id, table);

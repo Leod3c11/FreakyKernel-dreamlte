@@ -278,6 +278,7 @@ static int build_dyn_power_table(struct gpufreq_cooling_device *gpufreq_device,
 
 	for (freq = 0, i = 0; i < num_opps; i++) {
 		u32 voltage_mv;
+		unsigned long freq_mhz;
 		u64 power;
 
 		freq = gpu_dvfs_get_clock(num_opps - i - 1);
@@ -286,18 +287,19 @@ static int build_dyn_power_table(struct gpufreq_cooling_device *gpufreq_device,
 			continue;
 
 		voltage_mv = gpu_dvfs_get_voltage(freq) / 1000;
+		freq_mhz = (freq >= 10000) ? (freq / 1000) : freq;
 
 		/*
 		 * Do the multiplication with MHz and millivolt so as
 		 * to not overflow.
 		 */
-		power = (u64)capacitance * freq * voltage_mv * voltage_mv;
+		power = (u64)capacitance * freq_mhz * voltage_mv * voltage_mv;
 		do_div(power, 1000000000);
 
-		power_table[i].frequency = (unsigned int)freq;
+		power_table[cnt].frequency = (unsigned int)freq;
 
 		/* power is stored in mW */
-		power_table[i].power = power;
+		power_table[cnt].power = power;
 		cnt++;
 	}
 
@@ -477,7 +479,7 @@ static int get_static_power(struct gpufreq_cooling_device *gpufreq_device,
 			    struct thermal_zone_device *tz, unsigned long freq,
 			    u32 *power)
 {
-	unsigned long voltage;
+	int voltage;
 
 	if (freq == 0) {
 		*power = 0;
@@ -486,12 +488,13 @@ static int get_static_power(struct gpufreq_cooling_device *gpufreq_device,
 
 	voltage = gpu_dvfs_get_voltage(freq);
 
-	if (voltage == 0) {
+	if (voltage <= 0) {
 		pr_warn("Failed to get voltage for frequency %lu\n", freq);
 		return -EINVAL;
 	}
 
-	return lookup_static_power(gpufreq_device, voltage, tz->temperature, power);
+	return lookup_static_power(gpufreq_device, (unsigned long)voltage,
+				   tz->temperature, power);
 }
 
 /**
@@ -728,9 +731,11 @@ static int gpufreq_state2power(struct thermal_cooling_device *cdev,
 	int ret;
 	struct gpufreq_cooling_device *gpufreq_device = cdev->devdata;
 
-	freq = gpu_freq_table[state].frequency / 1000;
-	if (!freq)
+	freq = gpu_freq_table[state].frequency;
+	if (!freq || freq == CPUFREQ_TABLE_END || freq == CPUFREQ_ENTRY_INVALID)
 		return -EINVAL;
+	if (gpu_dvfs_get_max_freq() < 10000)
+		freq /= 1000;
 
 	dynamic_power = gpu_freq_to_power(gpufreq_device, freq);
 	ret = get_static_power(gpufreq_device, tz, freq, &static_power);
@@ -780,7 +785,8 @@ static int gpufreq_power2state(struct thermal_cooling_device *cdev,
 	dyn_power = dyn_power > 0 ? dyn_power : 0;
 	target_freq = gpu_power_to_freq(gpufreq_device, dyn_power);
 
-	*state = gpufreq_cooling_get_level(0, target_freq * 1000);
+	*state = gpufreq_cooling_get_level(0,
+			target_freq >= 10000 ? target_freq : target_freq * 1000);
 	if (*state == THERMAL_CSTATE_INVALID) {
 		pr_warn("Failed to convert %dKHz for gpu into a cdev state\n",
 				     target_freq);

@@ -680,6 +680,20 @@ static int __init init_ufc_table_dt(struct exynos_cpufreq_domain *domain,
 				if (freq >= table[c_index].master_freq)
 					break;
 			}
+			if (size >= 2 && freq > table[0].master_freq) {
+				if (ufc->info.ctrl_type == PM_QOS_MIN_LIMIT)
+					ufc->info.freq_table[index].limit_freq =
+						table[0].limit_freq;
+				else if (ufc->info.ctrl_type == PM_QOS_MAX_LIMIT)
+					ufc->info.freq_table[index].limit_freq =
+						first_domain()->max_freq;
+			} else if (ufc->info.ctrl_type == PM_QOS_MAX_LIMIT &&
+				   size >= 2 &&
+				   ufc->info.freq_table[index].limit_freq == table[0].limit_freq &&
+				   first_domain()->max_freq > table[0].limit_freq) {
+				ufc->info.freq_table[index].limit_freq =
+					first_domain()->max_freq;
+			}
 			pr_info("Master_freq : %u kHz - limit_freq : %u kHz\n",
 					ufc->info.freq_table[index].master_freq,
 					ufc->info.freq_table[index].limit_freq);

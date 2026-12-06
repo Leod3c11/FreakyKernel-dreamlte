@@ -321,7 +321,11 @@ manual_fail:
 #ifdef CONFIG_MALI_DVFS
 #ifdef CONFIG_MALI_PM_QOS
 	if (manual_pmqos_init) {
+#if defined(CONFIG_SOC_EXYNOS8895)
+		exynos8895_hc_manual_mif_qos_remove();
+#else
 		gpu_pm_qos_command(platform, GPU_CONTROL_PM_QOS_DEINIT);
+#endif
 		manual_pmqos_init = false;
 	}
 #endif
@@ -389,7 +393,7 @@ static ssize_t set_g3d_runtime_max(struct device *dev,
 	old_clock = exynos8895_g3d_runtime_max_khz;
 	exynos8895_g3d_runtime_max_khz = clock;
 
-	pr_emerg("G3D_FLIGHT RUNTIME_MAX old=%d new=%d level=%d\n",
+	pr_info("G3D runtime ceiling updated: %d -> %d kHz (level=%d)\n",
 		old_clock, clock, level);
 	exynos8895_g3d_persist_log(
 		EXYNOS8895_G3D_PERSIST_RUNTIME_MAX,
@@ -908,6 +912,14 @@ static ssize_t set_max_lock_dvfs(struct device *dev, struct device_attribute *at
 			GPU_LOG(DVFS_WARNING, DUMMY, 0u, 0u, "%s: invalid clock value (%d)\n", __func__, clock);
 			return -ENOENT;
 		}
+
+#if defined(CONFIG_SOC_EXYNOS8895)
+		if (clock > exynos8895_g3d_runtime_max_khz) {
+			pr_info("G3D runtime ceiling raised via dvfs_max_lock: %d -> %d kHz\n",
+				exynos8895_g3d_runtime_max_khz, clock);
+			exynos8895_g3d_runtime_max_khz = clock;
+		}
+#endif
 
 		if (clock == platform->gpu_max_clock)
 			gpu_dvfs_clock_lock(GPU_DVFS_MAX_UNLOCK, SYSFS_LOCK, 0);

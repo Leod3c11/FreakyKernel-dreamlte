@@ -47,6 +47,9 @@
 #include <soc/samsung/tmu.h>
 #include <soc/samsung/ect_parser.h>
 #include <soc/samsung/exynos-mcinfo.h>
+#if defined(CONFIG_SOC_EXYNOS8895)
+#include <soc/samsung/exynos8895-g3d-hardcoded.h>
+#endif
 #include <dt-bindings/thermal/thermal_exynos.h>
 
 #include "exynos_tmu.h"
@@ -155,7 +158,7 @@ static DEFINE_MUTEX (thermal_suspend_lock);
 
 /* list of multiple instance for each thermal sensor */
 static LIST_HEAD(dtm_dev_list);
-struct cpufreq_frequency_table gpu_freq_table[10];
+struct cpufreq_frequency_table gpu_freq_table[20];
 
 static u32 global_avg_con;
 
@@ -1247,11 +1250,33 @@ static int gpu_cooling_table_init(struct platform_device *pdev)
 	u32 gpu_idx_num = 0;
 	int ret = 0, i = 0;
 
+#if defined(CONFIG_SOC_EXYNOS8895)
+	if (exynos8895_g3d_hardcoded_active() &&
+	    EXYNOS8895_G3D_OPP_COUNT < ARRAY_SIZE(gpu_freq_table)) {
+		for (i = 0; i < EXYNOS8895_G3D_OPP_COUNT; i++) {
+			gpu_freq_table[i].flags = 0;
+			gpu_freq_table[i].driver_data = i;
+			gpu_freq_table[i].frequency =
+				exynos8895_g3d_opp_table[i].clock_khz;
+			dev_info(&pdev->dev, "[GPU TMU] index : %d, frequency : %u\n",
+				gpu_freq_table[i].driver_data,
+				gpu_freq_table[i].frequency);
+		}
+		gpu_freq_table[i].flags = 0;
+		gpu_freq_table[i].driver_data = i;
+		gpu_freq_table[i].frequency = CPUFREQ_TABLE_END;
+		return 0;
+	}
+#endif
+
 	/* gpu cooling frequency table parse */
 	ret = of_property_read_u32(pdev->dev.of_node, "gpu_idx_num",
 					&gpu_idx_num);
 	if (ret < 0)
 		dev_err(&pdev->dev, "gpu_idx_num happend error value\n");
+
+	if (gpu_idx_num > ARRAY_SIZE(gpu_freq_table))
+		gpu_idx_num = ARRAY_SIZE(gpu_freq_table);
 
 	if (gpu_idx_num) {
 		table_ptr = kzalloc(sizeof(struct cpufreq_frequency_table)

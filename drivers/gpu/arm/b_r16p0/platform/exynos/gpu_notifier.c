@@ -76,7 +76,18 @@ static int gpu_tmu_notifier(struct notifier_block *notifier,
 		gpu_tmu_normal_work(pkbdev);
 	} else if (event == GPU_THROTTLING || event == GPU_TRIPPING) {
 #ifdef CONFIG_MALI_DVFS
+		if (event == GPU_TRIPPING && frequency < platform->gpu_min_clock) {
+			frequency = platform->tmu_lock_clk[TRIPPING];
+		} else if (frequency == 0) {
+			gpu_tmu_normal_work(pkbdev);
+			frequency = platform->gpu_max_clock;
+			goto tmu_log;
+		} else if (frequency > 0 && frequency < platform->table_size &&
+			   platform->table) {
+			frequency = platform->table[frequency].clock;
+		}
 		gpu_dvfs_clock_lock(GPU_DVFS_MAX_LOCK, TMU_LOCK, frequency);
+tmu_log:
 #endif
 #if defined(CONFIG_EXYNOS_SNAPSHOT_THERMAL)
 		exynos_ss_thermal(NULL, 0, cooling_device_name, frequency);

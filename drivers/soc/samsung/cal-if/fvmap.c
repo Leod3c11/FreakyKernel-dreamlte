@@ -473,6 +473,11 @@ static bool exynos8895_g3d_opp_valid(
 	    opp->voltage_uv > EXYNOS8895_G3D_MAX_UV)
 		return false;
 
+	if (!opp->g3dm_voltage_uv || opp->g3dm_voltage_uv < opp->voltage_uv ||
+	    opp->g3dm_voltage_uv < EXYNOS8895_G3DM_MIN_UV ||
+	    opp->g3dm_voltage_uv > EXYNOS8895_G3DM_MAX_UV)
+		return false;
+
 	return true;
 }
 
@@ -718,9 +723,27 @@ static int exynos8895_g3d_write_expanded_map(struct fvmap_header *h,
 	return 0;
 }
 
+static void exynos8895_g3dm_write_expanded_map(unsigned int rv_off,
+					       unsigned int table_off)
+{
+	struct rate_volt_header *rv = sram_fvmap_base + rv_off;
+	unsigned char *table = sram_fvmap_base + table_off;
+	unsigned int i;
+
+	for (i = 0; i < EXYNOS8895_G3D_OPP_COUNT; i++) {
+		const struct exynos8895_g3d_hardcoded_opp *opp =
+			&exynos8895_g3d_opp_table[i];
+
+		rv->table[i].rate = opp->clock_khz;
+		rv->table[i].volt = opp->g3dm_voltage_uv;
+		table[i] = (unsigned char)i;
+	}
+}
+
 bool exynos8895_g3d_hardcoded_sync_cal(void)
 {
 	struct vclk *vclk;
+	struct vclk *vclk_g3dm;
 
 	vclk = cmucal_get_node(ACPM_VCLK_TYPE | EXYNOS8895_G3D_ACPM_INDEX);
 	if (!vclk)
@@ -736,6 +759,15 @@ bool exynos8895_g3d_hardcoded_sync_cal(void)
 	vclk->min_freq = exynos8895_g3d_opp_table[EXYNOS8895_G3D_OPP_COUNT - 1].clock_khz;
 	vclk->boot_freq = vclk->min_freq;
 	vclk->resume_freq = vclk->min_freq;
+
+	vclk_g3dm = cmucal_get_node(ACPM_VCLK_TYPE | EXYNOS8895_G3DM_ACPM_INDEX);
+	if (vclk_g3dm) {
+		vclk_g3dm->max_freq = vclk->max_freq;
+		vclk_g3dm->min_freq = vclk->min_freq;
+		vclk_g3dm->boot_freq = vclk->min_freq;
+		vclk_g3dm->resume_freq = vclk->min_freq;
+	}
+
 	exynos8895_g3d_cal_active = true;
 
 	pr_info("G3D hardcoded: CAL source view=%u rows %u..%u kHz (ECT LUT remains %u rows)\n",
@@ -747,30 +779,39 @@ EXPORT_SYMBOL_GPL(exynos8895_g3d_hardcoded_sync_cal);
 
 int exynos8895_g3d_hardcoded_apply(void)
 {
-	pr_emerg("G3D_FLIGHT FVMAP_APPLY_ENTER active=%d\n",
-		exynos8895_g3d_sram_active ? 1 : 0);
 	struct fvmap_header *header;
 	struct fvmap_header *h;
+	struct fvmap_header *h_g3dm = NULL;
 	struct rate_volt_header *old_rv;
+	struct rate_volt_header *old_g3dm_rv = NULL;
 	struct clocks *clks;
 	struct pll_header *old_pll;
 	struct pll_header *new_pll;
 	unsigned char *used = NULL;
 	unsigned char *reclaim = NULL;
 	unsigned int idx = EXYNOS8895_G3D_ACPM_INDEX;
+	unsigned int g3dm_idx = EXYNOS8895_G3DM_ACPM_INDEX;
+	unsigned int domains;
 	unsigned int rv_off;
 	unsigned int table_off;
 	unsigned int pll_off;
+	unsigned int g3dm_rv_off = 0;
+	unsigned int g3dm_table_off = 0;
 	unsigned int rv_bytes;
 	unsigned int table_bytes;
 	unsigned int pll_bytes;
+	unsigned int g3dm_table_bytes = 0;
 	unsigned int old_rv_bytes;
 	unsigned int old_table_bytes;
 	unsigned int old_pll_bytes;
+	unsigned int old_g3dm_rv_bytes = 0;
+	unsigned int old_g3dm_table_bytes = 0;
 	unsigned int old_init_rate = 0;
+	unsigned int old_g3dm_init_rate = 0;
 	unsigned int old_pll_off;
 	unsigned int pms_flags;
 	unsigned int i;
+	bool expand_g3dm = false;
 	int ret;
 
 	exynos8895_g3d_persist_log(
@@ -787,6 +828,9 @@ int exynos8895_g3d_hardcoded_apply(void)
 
 	header = sram_fvmap_base;
 	h = &header[idx];
+	domains = cmucal_get_list_size(ACPM_VCLK_TYPE);
+	if (g3dm_idx < domains)
+		h_g3dm = &header[g3dm_idx];
 
 	if (h->num_of_pll != 1 || h->num_of_members != 1 ||
 	    !h->o_members || !h->o_ratevolt || !h->o_tables)
@@ -823,12 +867,20 @@ int exynos8895_g3d_hardcoded_apply(void)
 			h, rv_off, table_off, pll_off,
 			new_pll->addr, new_pll->o_lock, pms_flags);
 
+		if (h_g3dm &&
+		    h_g3dm->num_of_lv == EXYNOS8895_G3D_OPP_COUNT &&
+		    h_g3dm->num_of_members == 1 &&
+		    h_g3dm->o_ratevolt && h_g3dm->o_tables &&
+		    h_g3dm->o_ratevolt + rv_bytes <= FVMAP_SIZE &&
+		    h_g3dm->o_tables + EXYNOS8895_G3D_OPP_COUNT <= FVMAP_SIZE) {
+			exynos8895_g3dm_write_expanded_map(
+				h_g3dm->o_ratevolt, h_g3dm->o_tables);
+		}
+		wmb();
+
 		exynos8895_g3d_sram_active = true;
-		pr_info("G3D V12: existing expanded FVMap refreshed rv=0x%x table=0x%x pll=0x%x\n",
+		pr_info("G3D V19: existing expanded FVMap refreshed rv=0x%x table=0x%x pll=0x%x\n",
 			rv_off, table_off, pll_off);
-		pr_emerg("G3D_FLIGHT FVMAP_REFRESH lv=%u rv=0x%x table=0x%x pll=0x%x init=%u\n",
-			h->num_of_lv, h->o_ratevolt, h->o_tables,
-			clks->addr[0], h->init_lv);
 		exynos8895_g3d_persist_log(
 			EXYNOS8895_G3D_PERSIST_FVMAP_REFRESH,
 			h->num_of_lv, h->o_ratevolt,
@@ -855,7 +907,7 @@ int exynos8895_g3d_hardcoded_apply(void)
 
 		if (rate != exynos8895_g3d_stock_rate[i] &&
 		    rate != exynos8895_g3d_stock_pll_rate[i]) {
-			pr_err("G3D V12: stock slot %u unexpected rate %u\n",
+			pr_err("G3D V19: stock slot %u unexpected rate %u\n",
 				i, rate);
 			return -EINVAL;
 		}
@@ -863,6 +915,46 @@ int exynos8895_g3d_hardcoded_apply(void)
 
 	if (h->init_lv < EXYNOS8895_G3D_STOCK_FVMAP_COUNT)
 		old_init_rate = old_rv->table[h->init_lv].rate;
+
+	/*
+	 * Validate paired dvs_g3dm (GPU SRAM voltage rail, domain 8).
+	 * Stock firmware disables the top 3 G3DM rows (0 uV), so expanding
+	 * dvfs_g3d without expanding dvs_g3dm leaves GPU SRAM starved/zeroed
+	 * above 572 MHz.
+	 */
+	if (h_g3dm &&
+	    h_g3dm->num_of_lv == EXYNOS8895_G3D_STOCK_FVMAP_COUNT &&
+	    h_g3dm->num_of_members == 1 && h_g3dm->num_of_pll == 0 &&
+	    h_g3dm->o_ratevolt && h_g3dm->o_tables) {
+		old_g3dm_rv_bytes = EXYNOS8895_G3D_STOCK_FVMAP_COUNT *
+			sizeof(struct rate_volt);
+		old_g3dm_table_bytes = EXYNOS8895_G3D_STOCK_FVMAP_COUNT *
+			h_g3dm->num_of_members;
+		g3dm_table_bytes = EXYNOS8895_G3D_OPP_COUNT *
+			h_g3dm->num_of_members;
+
+		if (h_g3dm->o_ratevolt + old_g3dm_rv_bytes <= FVMAP_SIZE &&
+		    h_g3dm->o_tables + old_g3dm_table_bytes <= FVMAP_SIZE) {
+			bool g3dm_match = true;
+
+			old_g3dm_rv = sram_fvmap_base + h_g3dm->o_ratevolt;
+			for (i = 0; i < EXYNOS8895_G3D_STOCK_FVMAP_COUNT; i++) {
+				unsigned int rate = old_g3dm_rv->table[i].rate;
+
+				if (rate != exynos8895_g3d_stock_rate[i] &&
+				    rate != exynos8895_g3d_stock_pll_rate[i]) {
+					g3dm_match = false;
+					break;
+				}
+			}
+			if (g3dm_match) {
+				expand_g3dm = true;
+				if (h_g3dm->init_lv < EXYNOS8895_G3D_STOCK_FVMAP_COUNT)
+					old_g3dm_init_rate =
+						old_g3dm_rv->table[h_g3dm->init_lv].rate;
+			}
+		}
+	}
 
 	old_pll_off = clks->addr[0];
 	if (old_pll_off + sizeof(struct pll_header) > FVMAP_SIZE)
@@ -903,11 +995,22 @@ int exynos8895_g3d_hardcoded_apply(void)
 	exynos8895_g3d_mark_bytes(
 		used, old_pll_off, old_pll_bytes, 0);
 
+	if (expand_g3dm) {
+		exynos8895_g3d_mark_bytes(
+			reclaim, h_g3dm->o_ratevolt, old_g3dm_rv_bytes, 1);
+		exynos8895_g3d_mark_bytes(
+			reclaim, h_g3dm->o_tables, old_g3dm_table_bytes, 1);
+		exynos8895_g3d_mark_bytes(
+			used, h_g3dm->o_ratevolt, old_g3dm_rv_bytes, 0);
+		exynos8895_g3d_mark_bytes(
+			used, h_g3dm->o_tables, old_g3dm_table_bytes, 0);
+	}
+
 	ret = exynos8895_g3d_find_region(
 		used, reclaim, h->o_ratevolt,
 		rv_bytes, 4U, &rv_off);
 	if (ret) {
-		pr_err("G3D V12: no %u-byte ratevolt region (%d)\n",
+		pr_err("G3D V19: no %u-byte ratevolt region (%d)\n",
 			rv_bytes, ret);
 		goto out;
 	}
@@ -916,7 +1019,7 @@ int exynos8895_g3d_hardcoded_apply(void)
 		used, reclaim, old_pll_off,
 		pll_bytes, 4U, &pll_off);
 	if (ret) {
-		pr_err("G3D V12: no %u-byte PLL region (%d)\n",
+		pr_err("G3D V19: no %u-byte PLL region (%d)\n",
 			pll_bytes, ret);
 		goto out;
 	}
@@ -925,9 +1028,29 @@ int exynos8895_g3d_hardcoded_apply(void)
 		used, reclaim, h->o_tables,
 		table_bytes, 4U, &table_off);
 	if (ret) {
-		pr_err("G3D V12: no %u-byte table region (%d)\n",
+		pr_err("G3D V19: no %u-byte table region (%d)\n",
 			table_bytes, ret);
 		goto out;
+	}
+
+	if (expand_g3dm) {
+		ret = exynos8895_g3d_find_region(
+			used, reclaim, h_g3dm->o_ratevolt,
+			rv_bytes, 4U, &g3dm_rv_off);
+		if (ret) {
+			pr_err("G3D V19: no %u-byte G3DM ratevolt region (%d)\n",
+				rv_bytes, ret);
+			goto out;
+		}
+
+		ret = exynos8895_g3d_find_region(
+			used, reclaim, h_g3dm->o_tables,
+			g3dm_table_bytes, 4U, &g3dm_table_off);
+		if (ret) {
+			pr_err("G3D V19: no %u-byte G3DM table region (%d)\n",
+				g3dm_table_bytes, ret);
+			goto out;
+		}
 	}
 
 	pms_flags = old_pll->pms[0] &
@@ -937,7 +1060,20 @@ int exynos8895_g3d_hardcoded_apply(void)
 		h, rv_off, table_off, pll_off,
 		old_pll->addr, old_pll->o_lock, pms_flags);
 
+	if (expand_g3dm)
+		exynos8895_g3dm_write_expanded_map(g3dm_rv_off, g3dm_table_off);
+
 	wmb();
+	if (expand_g3dm) {
+		h_g3dm->o_ratevolt = g3dm_rv_off;
+		h_g3dm->o_tables = g3dm_table_off;
+		h_g3dm->init_lv =
+			exynos8895_g3d_find_init_level(old_g3dm_init_rate);
+		wmb();
+		h_g3dm->num_of_lv = EXYNOS8895_G3D_OPP_COUNT;
+		wmb();
+	}
+
 	clks->addr[0] = pll_off;
 	h->o_ratevolt = rv_off;
 	h->o_tables = table_off;
@@ -949,12 +1085,12 @@ int exynos8895_g3d_hardcoded_apply(void)
 
 	exynos8895_g3d_sram_active = true;
 
-	pr_info("G3D V12: ACPM FVMap %u -> %u levels rv=0x%x table=0x%x pll=0x%x init=%u\n",
+	pr_info("G3D V19: ACPM FVMap %u -> %u levels g3d(rv=0x%x tbl=0x%x pll=0x%x init=%u) g3dm(%s rv=0x%x tbl=0x%x)\n",
 		EXYNOS8895_G3D_STOCK_FVMAP_COUNT,
 		EXYNOS8895_G3D_OPP_COUNT,
-		rv_off, table_off, pll_off, h->init_lv);
-	pr_emerg("G3D_FLIGHT FVMAP_EXPANDED levels=%u rv=0x%x table=0x%x pll=0x%x init=%u\n",
-		EXYNOS8895_G3D_OPP_COUNT, rv_off, table_off, pll_off, h->init_lv);
+		rv_off, table_off, pll_off, h->init_lv,
+		expand_g3dm ? "paired" : "unchanged",
+		g3dm_rv_off, g3dm_table_off);
 	exynos8895_g3d_persist_log(
 		EXYNOS8895_G3D_PERSIST_FVMAP_EXPANDED,
 		EXYNOS8895_G3D_OPP_COUNT, rv_off,
@@ -973,9 +1109,12 @@ int exynos8895_g3d_sram_debug_dump(char *buf, unsigned int size)
 {
 	struct fvmap_header *header;
 	struct rate_volt_header *rv;
+	struct rate_volt_header *g3dm_rv = NULL;
 	struct clocks *clks;
 	struct pll_header *pll;
 	unsigned int idx = EXYNOS8895_G3D_ACPM_INDEX;
+	unsigned int g3dm_idx = EXYNOS8895_G3DM_ACPM_INDEX;
+	unsigned int domains;
 	unsigned int pll_offset;
 	unsigned int i;
 	unsigned int len = 0;
@@ -986,11 +1125,23 @@ int exynos8895_g3d_sram_debug_dump(char *buf, unsigned int size)
 		return scnprintf(buf, size, "sram=unavailable\n");
 
 	header = sram_fvmap_base;
+	domains = cmucal_get_list_size(ACPM_VCLK_TYPE);
 	len += scnprintf(buf + len, size - len,
 		"G3D_SRAM idx=%u lv=%u members=%u pll=%u ratevolt_off=0x%x members_off=0x%x\n",
 		idx, header[idx].num_of_lv, header[idx].num_of_members,
 		header[idx].num_of_pll, header[idx].o_ratevolt,
 		header[idx].o_members);
+
+	if (g3dm_idx < domains) {
+		len += scnprintf(buf + len, size - len,
+			"G3DM_SRAM idx=%u lv=%u ratevolt_off=0x%x table_off=0x%x\n",
+			g3dm_idx, header[g3dm_idx].num_of_lv,
+			header[g3dm_idx].o_ratevolt, header[g3dm_idx].o_tables);
+		if (header[g3dm_idx].num_of_lv == EXYNOS8895_G3D_OPP_COUNT &&
+		    (unsigned int)header[g3dm_idx].o_ratevolt +
+		    sizeof(struct rate_volt) * EXYNOS8895_G3D_OPP_COUNT <= FVMAP_SIZE)
+			g3dm_rv = sram_fvmap_base + header[g3dm_idx].o_ratevolt;
+	}
 
 	if (header[idx].num_of_lv != EXYNOS8895_G3D_OPP_COUNT ||
 	    header[idx].num_of_pll < 1 || header[idx].num_of_members < 1)
@@ -1017,7 +1168,7 @@ int exynos8895_g3d_sram_debug_dump(char *buf, unsigned int size)
 		"pll_addr=0x%08x expected_lo=0x%04x\n",
 		pll->addr, EXYNOS8895_G3D_PLL_SFR_LO);
 	len += scnprintf(buf + len, size - len,
-		"slot live_rate live_uv pms_raw M P S | src_rate src_uv src_M src_P src_S acpm_key mif\n");
+		"slot live_rate live_uv g3dm_uv pms_raw M P S | src_rate src_uv src_g3dm src_M src_P src_S mif\n");
 
 	for (i = 0; i < EXYNOS8895_G3D_OPP_COUNT && len < size; i++) {
 		const struct exynos8895_g3d_hardcoded_opp *opp = &exynos8895_g3d_opp_table[i];
@@ -1025,11 +1176,14 @@ int exynos8895_g3d_sram_debug_dump(char *buf, unsigned int size)
 		unsigned int m = (raw >> 16) & 0x3ffU;
 		unsigned int p = (raw >> 8) & 0x3fU;
 		unsigned int s = raw & 0x7U;
+		unsigned int g3dm_uv = g3dm_rv ? g3dm_rv->table[i].volt : 0;
+
 		len += scnprintf(buf + len, size - len,
-			"%u %u %u 0x%08x %u %u %u | %u %u %u %u %u %u %u\n",
-			i, rv->table[i].rate, rv->table[i].volt, raw, m, p, s,
-			opp->clock_khz, opp->voltage_uv, opp->pll_m, opp->pll_p,
-			opp->pll_s, opp->acpm_key_khz, opp->mem_freq);
+			"%u %u %u %u 0x%08x %u %u %u | %u %u %u %u %u %u %u\n",
+			i, rv->table[i].rate, rv->table[i].volt, g3dm_uv,
+			raw, m, p, s,
+			opp->clock_khz, opp->voltage_uv, opp->g3dm_voltage_uv,
+			opp->pll_m, opp->pll_p, opp->pll_s, opp->mem_freq);
 	}
 	return len;
 }
@@ -1740,20 +1894,27 @@ static void fvmap_copy_from_sram(void __iomem *map_base, void __iomem *sram_base
 
 			/* increase cpucl1 voltages */
 			if (strcmp(vclk->name, "dvfs_cpucl1") == 0) {
-				if ((old->table[j].rate == 1898000) && (old->table[j].volt < 1200000))
+				if ((old->table[j].rate == 1898000) && (old->table[j].volt < 1200000)) {
 					old->table[j].volt = 1200000;
-				else if ((old->table[j].rate == 2002000) && (old->table[j].volt < 1300000))
-					old->table[j].volt = 1300000;
+					wmb();
+				} else if ((old->table[j].rate == 2002000) && (old->table[j].volt < 1250000)) {
+					old->table[j].volt = 1250000;
+					wmb();
+				}
 			}
 
 			/* increase cpucl0 voltages */
 			if (strcmp(vclk->name, "dvfs_cpucl0") == 0) {
-				if ((old->table[j].rate == 2652000) && (old->table[j].volt < 1150000))
+				if ((old->table[j].rate == 2652000) && (old->table[j].volt < 1150000)) {
 					old->table[j].volt = 1150000;
-				else if ((old->table[j].rate == 2704000) && (old->table[j].volt < 1175000))
+					wmb();
+				} else if ((old->table[j].rate == 2704000) && (old->table[j].volt < 1175000)) {
 					old->table[j].volt = 1175000;
-				else if ((old->table[j].rate == 2808000) && (old->table[j].volt < 1400000))
-					old->table[j].volt = 1400000;
+					wmb();
+				} else if ((old->table[j].rate == 2808000) && (old->table[j].volt < 1275000)) {
+					old->table[j].volt = 1275000;
+					wmb();
+				}
 			}
 
 			new->table[j].rate = old->table[j].rate;

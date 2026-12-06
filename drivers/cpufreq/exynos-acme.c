@@ -972,6 +972,12 @@ static __init void set_boot_qos(struct exynos_cpufreq_domain *domain,
 	boot_qos = domain->max_freq;
 	if (!of_property_read_u32(dn, "pm_qos-booting", &val))
 		boot_qos = min(boot_qos, val);
+#if defined(CONFIG_SOC_EXYNOS8895)
+	else if (cpumask_test_cpu(4, &domain->cpus))
+		boot_qos = min(boot_qos, EXYNOS8895_HC_CPUCL0_BOOT_KHZ);
+	else if (cpumask_test_cpu(0, &domain->cpus))
+		boot_qos = min(boot_qos, EXYNOS8895_HC_CPUCL1_BOOT_KHZ);
+#endif
 
 	/*
 	 * Before setting booting pm_qos, ACME driver check thermal condition.
@@ -1140,6 +1146,10 @@ static int init_constraint_table_dt(struct exynos_cpufreq_domain *domain,
 				break;
 
 		}
+
+		if (size >= 2 && freq > table[0].master_freq)
+			dm->c.freq_table[index].constraint_freq
+				= table[0].constraint_freq;
 	}
 
 	kfree(table);

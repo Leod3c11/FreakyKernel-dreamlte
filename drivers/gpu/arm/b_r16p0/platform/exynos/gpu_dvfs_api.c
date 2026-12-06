@@ -145,14 +145,6 @@ int gpu_set_target_clk_vol(int clk, bool pending_is_allowed)
 
 	target_clk = gpu_check_target_clock(platform, clk);
 #if defined(CONFIG_SOC_EXYNOS8895)
-	if (clk >= EXYNOS8895_G3D_FLIGHTLOG_MIN_KHZ ||
-	    target_clk >= EXYNOS8895_G3D_FLIGHTLOG_MIN_KHZ ||
-	    platform->cur_clock >= EXYNOS8895_G3D_FLIGHTLOG_MIN_KHZ)
-		pr_emerg("G3D_FLIGHT GPU_REQ req=%d target=%d cur=%d step=%d power=%d dvs=%d pending=%d\n",
-			clk, target_clk, platform->cur_clock, platform->step,
-			platform->power_status ? 1 : 0,
-			platform->dvs_is_enabled ? 1 : 0,
-			platform->dvfs_pending);
 	exynos8895_g3d_persist_log(
 		EXYNOS8895_G3D_PERSIST_GPU_REQ,
 		(unsigned int)clk, (unsigned int)target_clk,
@@ -179,11 +171,9 @@ int gpu_set_target_clk_vol(int clk, bool pending_is_allowed)
 	ret = gpu_control_set_dvfs(kbdev, target_clk);
 	if (ret) {
 #if defined(CONFIG_SOC_EXYNOS8895)
-		if (target_clk >= EXYNOS8895_G3D_FLIGHTLOG_MIN_KHZ ||
-		    platform->cur_clock >= EXYNOS8895_G3D_FLIGHTLOG_MIN_KHZ)
-			pr_emerg("G3D_FLIGHT GPU_FAIL target=%d cur=%d ret=%d volt=%d\n",
-				target_clk, platform->cur_clock, ret,
-				gpu_get_cur_voltage(platform));
+		pr_err("G3D DVFS failed target=%d cur=%d ret=%d volt=%d\n",
+			target_clk, platform->cur_clock, ret,
+			gpu_get_cur_voltage(platform));
 		exynos8895_g3d_persist_log(
 			EXYNOS8895_G3D_PERSIST_GPU_FAIL,
 			(unsigned int)target_clk,
@@ -195,11 +185,6 @@ int gpu_set_target_clk_vol(int clk, bool pending_is_allowed)
 		return ret;
 	}
 #if defined(CONFIG_SOC_EXYNOS8895)
-	if (target_clk >= EXYNOS8895_G3D_FLIGHTLOG_MIN_KHZ ||
-	    platform->cur_clock >= EXYNOS8895_G3D_FLIGHTLOG_MIN_KHZ)
-		pr_emerg("G3D_FLIGHT GPU_DVFS_OK target=%d cur=%d volt=%d margin=%d\n",
-			target_clk, platform->cur_clock,
-			gpu_get_cur_voltage(platform), platform->voltage_margin);
 	exynos8895_g3d_persist_log(
 		EXYNOS8895_G3D_PERSIST_GPU_OK,
 		(unsigned int)target_clk,
@@ -227,11 +212,6 @@ int gpu_set_target_clk_vol(int clk, bool pending_is_allowed)
 	GPU_LOG(DVFS_DEBUG, DUMMY, 0u, 0u, "clk[%d -> %d], vol[%d (margin : %d)]\n",
 		prev_clk, target_clk, gpu_get_cur_voltage(platform), platform->voltage_margin);
 #if defined(CONFIG_SOC_EXYNOS8895)
-	if (target_clk >= EXYNOS8895_G3D_FLIGHTLOG_MIN_KHZ ||
-	    prev_clk >= EXYNOS8895_G3D_FLIGHTLOG_MIN_KHZ)
-		pr_emerg("G3D_FLIGHT GPU_DONE prev=%d target=%d cur=%d volt=%d step=%d\n",
-			prev_clk, target_clk, platform->cur_clock,
-			gpu_get_cur_voltage(platform), platform->step);
 	exynos8895_g3d_persist_log(
 		EXYNOS8895_G3D_PERSIST_GPU_DONE,
 		(unsigned int)target_clk,
