@@ -229,11 +229,21 @@ struct panel_device {
 
 	unsigned char panel_id[3];
 
-	/* EXYNOS8895-D14015-REFRESH-LAB-V3 */
+	/* EXYNOS8895-S6E3HA6-DISPLAY-OC-90HZ */
 	u8 oc_refresh_selector;
 	u64 oc_te_window_start_ns;
 	u32 oc_te_frames;
 	u32 oc_te_rate_millihz;
+	u32 oc_auto_revert_sec;
+	char oc_mode_name[32];
+	char oc_last_cmd[96];
+	bool oc_f2_saved;
+	u8 oc_f2_stock[16];
+	bool oc_c5_saved;
+	u8 oc_c5_stock[19];
+	bool oc_cb_saved;
+	u8 oc_cb_stock[58];
+	struct delayed_work oc_revert_work;
 
 	struct v4l2_subdev sd;
 

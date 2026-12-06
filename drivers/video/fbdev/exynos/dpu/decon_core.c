@@ -1727,6 +1727,8 @@ static void __decon_update_regs(struct decon_device *decon, struct decon_reg_dat
 	decon_dbg("decon%d: fps=%d\n", decon->id, fps);
 
 	timeout_val = (1000U / fps) * 2;
+	if (timeout_val < 32U)
+		timeout_val = 32U;
 
 	decon_set_aclk_base_timeout(decon, timeout_val);
 

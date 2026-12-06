@@ -53,20 +53,36 @@ static int panel_prepare(struct panel_device *panel,
 		struct common_panel_info *info);
 
 
-/* EXYNOS8895-D14015-REFRESH-LAB-V3
+/* EXYNOS8895-S6E3HA6-DISPLAY-OC-90HZ
  *
- * Runtime-only refresh selector lab for the exact Dream1 panel ID D1:40:15
- * (Samsung AMB577MQ01 / S6E3HA6). Nothing is sent at boot. The stock Samsung
- * DTB/extra and stock 60-Hz initialization remain untouched.
+ * Runtime display overclock & DDIC timing lab for Galaxy S8 (dreamlte / S6E3HA6).
+ * Boot remains 100% stock 60 Hz for guaranteed safe startup.
  *
- * Sysfs:
- *   /sys/class/lcd/panel/oc_refresh_sel
- *
- * Write 0x00..0x0F to send DCS 0x60,<selector> followed by F7,03 update.
- * Selector 0x00 is the known stock 60-Hz restore value. The V2 experiment
- * established that selector 0x04 produces ~30 Hz on this exact D14015 panel.
- * Unknown selectors are intentionally runtime-only and a reboot returns stock.
+ * Sysfs under /sys/class/lcd/panel/:
+ *   oc_refresh_mode    - Named presets (stock/60, 30, sel08/10/20/21,
+ *                        ltps75/85/90, ltps_b39_75/90, vfp_min) + live TE Hz
+ *   oc_refresh_sel     - Direct DCS 0x60,<0x00..0xFF> + F7,03 selector
+ *   oc_auto_revert_sec - Safety auto-revert timer to stock 60 Hz (default 15s; 0=off)
+ *   oc_ddic_dump       - Live hex dump of S6E3HA6 timing/OSC registers
+ *   oc_ddic_cmd        - Safe raw Level 0..3 MIPI DCS write + optional B0/F7
  */
+static const u8 panel_oc_stock_cb[58] = {
+	0x04, 0x01, 0x00, 0x00, 0x00, 0x60, 0x80, 0x00,
+	0x00, 0x0C, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x1D, 0x9C, 0x00, 0x00, 0x00, 0x00, 0x0A,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xB8, 0x00,
+	0x00, 0x80, 0x00, 0x00, 0x00, 0x13, 0x15, 0x06,
+	0x8F, 0x07, 0x02, 0x00, 0x00, 0x80, 0xC0, 0x00,
+	0x00, 0x00
+};
+
+static const u8 panel_oc_stock_c5[19] = {
+	0x0D, 0x08, 0x40, 0x19, 0xB7, 0x07, 0x1F, 0x81,
+	0x25, 0xCE, 0x79, 0x77, 0x73, 0x00, 0xFF, 0x78,
+	0x8F, 0x00, 0x00
+};
+
 static bool panel_oc_is_d14015(struct panel_device *panel)
 {
 	struct panel_info *pi;
@@ -93,21 +109,217 @@ static int panel_oc_mipi_write(struct panel_device *panel,
 	return 0;
 }
 
+static void panel_oc_reset_meters(struct panel_device *panel)
+{
+	panel->oc_te_window_start_ns = 0;
+	panel->oc_te_frames = 0;
+	panel->oc_te_rate_millihz = 0;
+	decon_oc_reset_te_meter();
+}
+
+static void panel_oc_arm_revert(struct panel_device *panel)
+{
+	cancel_delayed_work(&panel->oc_revert_work);
+	if (panel->oc_auto_revert_sec > 0)
+		schedule_delayed_work(&panel->oc_revert_work,
+				msecs_to_jiffies(panel->oc_auto_revert_sec * 1000U));
+}
+
+static void panel_oc_snapshot_stock_locked(struct panel_device *panel)
+{
+	if (!panel || panel->state.cur_state != PANEL_STATE_NORMAL)
+		return;
+	if (panel->oc_f2_saved && panel->oc_c5_saved && panel->oc_cb_saved)
+		return;
+
+	if (panel_set_key(panel, 3, true))
+		return;
+
+	if (!panel->oc_f2_saved) {
+		if (panel_rx_nbytes(panel, DSI_PKT_TYPE_RD,
+				panel->oc_f2_stock, 0xF2, 0,
+				sizeof(panel->oc_f2_stock)) == sizeof(panel->oc_f2_stock))
+			panel->oc_f2_saved = true;
+	}
+	if (!panel->oc_c5_saved) {
+		if (panel_rx_nbytes(panel, DSI_PKT_TYPE_RD,
+				panel->oc_c5_stock, 0xC5, 0,
+				sizeof(panel->oc_c5_stock)) == sizeof(panel->oc_c5_stock))
+			panel->oc_c5_saved = true;
+	}
+	if (!panel->oc_cb_saved) {
+		if (panel_rx_nbytes(panel, DSI_PKT_TYPE_RD,
+				panel->oc_cb_stock, 0xCB, 0,
+				sizeof(panel->oc_cb_stock)) == sizeof(panel->oc_cb_stock))
+			panel->oc_cb_saved = true;
+	}
+
+	panel_set_key(panel, 3, false);
+}
+
+static int panel_oc_restore_stock_locked(struct panel_device *panel)
+{
+	int ret = 0, off_ret;
+	const u8 freq_stock[] = { 0x60, 0x00 };
+	const u8 update[] = { 0xF7, 0x03 };
+	u8 cb_pkt[1 + sizeof(panel_oc_stock_cb)];
+	u8 c5_pkt[1 + sizeof(panel_oc_stock_c5)];
+	u8 f2_pkt[1 + sizeof(panel->oc_f2_stock)];
+
+	if (!panel || panel->state.cur_state != PANEL_STATE_NORMAL)
+		return -EBUSY;
+
+	cb_pkt[0] = 0xCB;
+	memcpy(&cb_pkt[1],
+		panel->oc_cb_saved ? panel->oc_cb_stock : panel_oc_stock_cb,
+		sizeof(panel_oc_stock_cb));
+
+	c5_pkt[0] = 0xC5;
+	memcpy(&c5_pkt[1],
+		panel->oc_c5_saved ? panel->oc_c5_stock : panel_oc_stock_c5,
+		sizeof(panel_oc_stock_c5));
+
+	ret = panel_set_key(panel, 3, true);
+	if (ret)
+		return ret;
+
+	ret = panel_oc_mipi_write(panel, freq_stock, ARRAY_SIZE(freq_stock));
+	if (!ret)
+		ret = panel_oc_mipi_write(panel, cb_pkt, sizeof(cb_pkt));
+	if (!ret)
+		ret = panel_oc_mipi_write(panel, c5_pkt, sizeof(c5_pkt));
+	if (!ret && panel->oc_f2_saved) {
+		f2_pkt[0] = 0xF2;
+		memcpy(&f2_pkt[1], panel->oc_f2_stock, sizeof(panel->oc_f2_stock));
+		ret = panel_oc_mipi_write(panel, f2_pkt, sizeof(f2_pkt));
+	}
+	if (!ret)
+		ret = panel_oc_mipi_write(panel, update, ARRAY_SIZE(update));
+
+	off_ret = panel_set_key(panel, 3, false);
+	if (!ret && off_ret)
+		ret = off_ret;
+
+	if (!ret) {
+		panel->oc_refresh_selector = 0x00;
+		strlcpy(panel->oc_mode_name, "stock", sizeof(panel->oc_mode_name));
+		decon_oc_set_target_fps(60);
+		panel_oc_reset_meters(panel);
+		panel_info("PANEL:INFO:%s:restored stock 60Hz\n", __func__);
+	}
+
+	return ret;
+}
+
+static void panel_oc_revert_work_fn(struct work_struct *work)
+{
+	struct panel_device *panel = container_of(to_delayed_work(work),
+			struct panel_device, oc_revert_work);
+
+	mutex_lock(&panel->op_lock);
+	if (panel->state.cur_state == PANEL_STATE_NORMAL &&
+	    strcmp(panel->oc_mode_name, "stock") != 0) {
+		panel_info("PANEL:INFO:%s:auto-reverting mode '%s' to stock 60Hz\n",
+			__func__, panel->oc_mode_name);
+		panel_oc_restore_stock_locked(panel);
+	}
+	mutex_unlock(&panel->op_lock);
+}
+
+static int panel_oc_write_cb_locked(struct panel_device *panel,
+		int byte_idx_1based, u8 val, u32 target_fps, const char *mode_name)
+{
+	int ret, off_ret;
+	u8 cb_pkt[1 + sizeof(panel_oc_stock_cb)];
+	const u8 update[] = { 0xF7, 0x03 };
+
+	if (byte_idx_1based < 1 || byte_idx_1based > (int)sizeof(panel_oc_stock_cb))
+		return -EINVAL;
+
+	panel_oc_snapshot_stock_locked(panel);
+	cb_pkt[0] = 0xCB;
+	memcpy(&cb_pkt[1],
+		panel->oc_cb_saved ? panel->oc_cb_stock : panel_oc_stock_cb,
+		sizeof(panel_oc_stock_cb));
+	cb_pkt[byte_idx_1based] = val;
+
+	ret = panel_set_key(panel, 2, true);
+	if (ret)
+		return ret;
+
+	ret = panel_oc_mipi_write(panel, cb_pkt, sizeof(cb_pkt));
+	if (!ret)
+		ret = panel_oc_mipi_write(panel, update, ARRAY_SIZE(update));
+
+	off_ret = panel_set_key(panel, 2, false);
+	if (!ret && off_ret)
+		ret = off_ret;
+
+	if (!ret) {
+		strlcpy(panel->oc_mode_name, mode_name, sizeof(panel->oc_mode_name));
+		decon_oc_set_target_fps(target_fps);
+		panel_oc_reset_meters(panel);
+		panel_info("PANEL:INFO:%s:mode=%s CB[%d]=0x%02X target_fps=%u\n",
+			__func__, mode_name, byte_idx_1based, val, target_fps);
+	}
+
+	return ret;
+}
+
+static int panel_oc_write_sel_locked(struct panel_device *panel,
+		u8 selector, u32 target_fps, const char *mode_name)
+{
+	int ret, off_ret;
+	u8 freq[] = { 0x60, selector };
+	const u8 update[] = { 0xF7, 0x03 };
+
+	ret = panel_set_key(panel, 2, true);
+	if (ret)
+		return ret;
+
+	ret = panel_oc_mipi_write(panel, freq, ARRAY_SIZE(freq));
+	if (!ret)
+		ret = panel_oc_mipi_write(panel, update, ARRAY_SIZE(update));
+
+	off_ret = panel_set_key(panel, 2, false);
+	if (!ret && off_ret)
+		ret = off_ret;
+
+	if (!ret) {
+		panel->oc_refresh_selector = selector;
+		strlcpy(panel->oc_mode_name, mode_name, sizeof(panel->oc_mode_name));
+		decon_oc_set_target_fps(target_fps);
+		panel_oc_reset_meters(panel);
+		panel_info("PANEL:INFO:%s:mode=%s 0x60=0x%02X target_fps=%u\n",
+			__func__, mode_name, selector, target_fps);
+	}
+
+	return ret;
+}
+
 static ssize_t oc_refresh_sel_show(struct device *dev,
 		struct device_attribute *attr, char *buf)
 {
 	struct panel_device *panel = dev_get_drvdata(dev);
+	u32 inst_mhz = 0;
+	u32 avg_mhz;
 
 	if (!panel)
 		return -ENODEV;
 
+	avg_mhz = decon_oc_get_te_millihz(&inst_mhz);
+	if (!avg_mhz)
+		avg_mhz = panel->oc_te_rate_millihz;
+
 	return scnprintf(buf, PAGE_SIZE,
-		"panel=%02X%02X%02X selector=0x%02X physical_te=%u.%03uHz "
-		"boot=stock60 dsi=stock\n",
+		"panel=%02X%02X%02X mode=%s selector=0x%02X "
+		"te_avg=%u.%03uHz te_inst=%u.%03uHz auto_revert=%us\n",
 		panel->panel_data.id[0], panel->panel_data.id[1],
-		panel->panel_data.id[2], panel->oc_refresh_selector,
-		panel->oc_te_rate_millihz / 1000,
-		panel->oc_te_rate_millihz % 1000);
+		panel->panel_data.id[2], panel->oc_mode_name,
+		panel->oc_refresh_selector,
+		avg_mhz / 1000U, avg_mhz % 1000U,
+		inst_mhz / 1000U, inst_mhz % 1000U,
+		panel->oc_auto_revert_sec);
 }
 
 static ssize_t oc_refresh_sel_store(struct device *dev,
@@ -115,59 +327,358 @@ static ssize_t oc_refresh_sel_store(struct device *dev,
 {
 	struct panel_device *panel = dev_get_drvdata(dev);
 	unsigned int selector;
-	int ret = 0, off_ret;
-	const u8 key_on[] = { 0xF0, 0x5A, 0x5A };
-	u8 freq[] = { 0x60, 0x00 };
-	const u8 update[] = { 0xF7, 0x03 };
-	const u8 key_off[] = { 0xF0, 0xA5, 0xA5 };
+	char name[16];
+	int ret;
 
 	if (!panel)
-		return -ENODEV;
-	if (!panel_oc_is_d14015(panel))
 		return -ENODEV;
 	if (panel->state.cur_state != PANEL_STATE_NORMAL)
 		return -EBUSY;
 	if (kstrtouint(buf, 0, &selector))
 		return -EINVAL;
-	if (selector > 0x0F)
+	if (selector > 0xFF)
 		return -ERANGE;
 
-	freq[1] = (u8)selector;
+	mutex_lock(&panel->op_lock);
+	if (selector == 0x00) {
+		cancel_delayed_work(&panel->oc_revert_work);
+		ret = panel_oc_restore_stock_locked(panel);
+	} else {
+		scnprintf(name, sizeof(name), "sel%02X", selector);
+		ret = panel_oc_write_sel_locked(panel, (u8)selector,
+				selector == 0x04 ? 30 : 90, name);
+		if (!ret)
+			panel_oc_arm_revert(panel);
+	}
+	mutex_unlock(&panel->op_lock);
+
+	return ret ? ret : count;
+}
+static DEVICE_ATTR(oc_refresh_sel, S_IRUGO | S_IWUSR,
+		oc_refresh_sel_show, oc_refresh_sel_store);
+
+static ssize_t oc_refresh_mode_show(struct device *dev,
+		struct device_attribute *attr, char *buf)
+{
+	struct panel_device *panel = dev_get_drvdata(dev);
+	u32 inst_mhz = 0;
+	u32 avg_mhz;
+
+	if (!panel)
+		return -ENODEV;
+
+	avg_mhz = decon_oc_get_te_millihz(&inst_mhz);
+	if (!avg_mhz)
+		avg_mhz = panel->oc_te_rate_millihz;
+
+	return scnprintf(buf, PAGE_SIZE,
+		"panel=%02X%02X%02X mode=%s sel=0x%02X te_avg=%u.%03uHz "
+		"te_inst=%u.%03uHz auto_revert_sec=%u\n"
+		"presets: stock 60 30 sel08 sel10 sel20 sel21 "
+		"ltps75 ltps85 ltps90 ltps_b39_75 ltps_b39_90 vfp_min\n",
+		panel->panel_data.id[0], panel->panel_data.id[1],
+		panel->panel_data.id[2], panel->oc_mode_name,
+		panel->oc_refresh_selector,
+		avg_mhz / 1000U, avg_mhz % 1000U,
+		inst_mhz / 1000U, inst_mhz % 1000U,
+		panel->oc_auto_revert_sec);
+}
+
+static ssize_t oc_refresh_mode_store(struct device *dev,
+		struct device_attribute *attr, const char *buf, size_t count)
+{
+	struct panel_device *panel = dev_get_drvdata(dev);
+	char mode[32];
+	int ret = -EINVAL;
+
+	if (!panel)
+		return -ENODEV;
+	if (panel->state.cur_state != PANEL_STATE_NORMAL)
+		return -EBUSY;
+
+	if (sscanf(buf, "%31s", mode) != 1)
+		return -EINVAL;
 
 	mutex_lock(&panel->op_lock);
-
-	ret = panel_oc_mipi_write(panel, key_on, ARRAY_SIZE(key_on));
-	if (ret)
+	if (!strcmp(mode, "stock") || !strcmp(mode, "60")) {
+		cancel_delayed_work(&panel->oc_revert_work);
+		ret = panel_oc_restore_stock_locked(panel);
 		goto out_unlock;
+	}
 
-	ret = panel_oc_mipi_write(panel, freq, ARRAY_SIZE(freq));
+	if (!strcmp(mode, "30")) {
+		ret = panel_oc_write_sel_locked(panel, 0x04, 30, "30");
+	} else if (!strcmp(mode, "sel08")) {
+		ret = panel_oc_write_sel_locked(panel, 0x08, 90, "sel08");
+	} else if (!strcmp(mode, "sel10")) {
+		ret = panel_oc_write_sel_locked(panel, 0x10, 90, "sel10");
+	} else if (!strcmp(mode, "sel20")) {
+		ret = panel_oc_write_sel_locked(panel, 0x20, 90, "sel20");
+	} else if (!strcmp(mode, "sel21")) {
+		ret = panel_oc_write_sel_locked(panel, 0x21, 90, "sel21");
+	} else if (!strcmp(mode, "ltps75")) {
+		ret = panel_oc_write_cb_locked(panel, 32, 0x08, 75, "ltps75");
+	} else if (!strcmp(mode, "ltps85")) {
+		ret = panel_oc_write_cb_locked(panel, 32, 0x07, 85, "ltps85");
+	} else if (!strcmp(mode, "ltps90")) {
+		ret = panel_oc_write_cb_locked(panel, 32, 0x06, 90, "ltps90");
+	} else if (!strcmp(mode, "ltps_b39_75")) {
+		ret = panel_oc_write_cb_locked(panel, 39, 0xA6, 75, "ltps_b39_75");
+	} else if (!strcmp(mode, "ltps_b39_90")) {
+		ret = panel_oc_write_cb_locked(panel, 39, 0x95, 90, "ltps_b39_90");
+	} else if (!strcmp(mode, "vfp_min")) {
+		u8 f2_pkt[1 + sizeof(panel->oc_f2_stock)];
+		const u8 update[] = { 0xF7, 0x03 };
+		int off_ret;
+
+		panel_oc_snapshot_stock_locked(panel);
+		if (!panel->oc_f2_saved) {
+			ret = -EIO;
+		} else {
+			f2_pkt[0] = 0xF2;
+			memcpy(&f2_pkt[1], panel->oc_f2_stock,
+				sizeof(panel->oc_f2_stock));
+			if (f2_pkt[2] > 0x02)
+				f2_pkt[2] = 0x02;
+			if (f2_pkt[3] > 0x01)
+				f2_pkt[3] = 0x01;
+			ret = panel_set_key(panel, 2, true);
+			if (!ret) {
+				ret = panel_oc_mipi_write(panel, f2_pkt, sizeof(f2_pkt));
+				if (!ret)
+					ret = panel_oc_mipi_write(panel, update,
+							ARRAY_SIZE(update));
+				off_ret = panel_set_key(panel, 2, false);
+				if (!ret && off_ret)
+					ret = off_ret;
+			}
+			if (!ret) {
+				strlcpy(panel->oc_mode_name, "vfp_min",
+					sizeof(panel->oc_mode_name));
+				decon_oc_set_target_fps(90);
+				panel_oc_reset_meters(panel);
+			}
+		}
+	}
+
 	if (!ret)
+		panel_oc_arm_revert(panel);
+
+out_unlock:
+	mutex_unlock(&panel->op_lock);
+	return ret ? ret : count;
+}
+static DEVICE_ATTR(oc_refresh_mode, S_IRUGO | S_IWUSR,
+		oc_refresh_mode_show, oc_refresh_mode_store);
+
+static ssize_t oc_auto_revert_sec_show(struct device *dev,
+		struct device_attribute *attr, char *buf)
+{
+	struct panel_device *panel = dev_get_drvdata(dev);
+
+	if (!panel)
+		return -ENODEV;
+
+	return scnprintf(buf, PAGE_SIZE, "%u\n", panel->oc_auto_revert_sec);
+}
+
+static ssize_t oc_auto_revert_sec_store(struct device *dev,
+		struct device_attribute *attr, const char *buf, size_t count)
+{
+	struct panel_device *panel = dev_get_drvdata(dev);
+	unsigned int sec;
+
+	if (!panel)
+		return -ENODEV;
+	if (kstrtouint(buf, 0, &sec))
+		return -EINVAL;
+	if (sec > 120)
+		return -ERANGE;
+
+	panel->oc_auto_revert_sec = sec;
+	if (sec == 0)
+		cancel_delayed_work(&panel->oc_revert_work);
+
+	return count;
+}
+static DEVICE_ATTR(oc_auto_revert_sec, S_IRUGO | S_IWUSR,
+		oc_auto_revert_sec_show, oc_auto_revert_sec_store);
+
+static ssize_t oc_ddic_dump_show(struct device *dev,
+		struct device_attribute *attr, char *buf)
+{
+	struct panel_device *panel = dev_get_drvdata(dev);
+	static const struct {
+		u8 reg;
+		u8 len;
+		const char *name;
+	} regs[] = {
+		{ 0x60, 4,  "FREQ_60" },
+		{ 0xB9, 8,  "TSP_B9"  },
+		{ 0xBD, 8,  "AID_BD"  },
+		{ 0xC0, 8,  "REG_C0"  },
+		{ 0xC2, 8,  "REG_C2"  },
+		{ 0xC5, 19, "FFC_C5"  },
+		{ 0xCB, 58, "LTPS_CB" },
+		{ 0xF2, 16, "COND_F2" },
+		{ 0xF4, 12, "REG_F4"  },
+		{ 0xF6, 12, "REG_F6"  },
+		{ 0xFE, 8,  "OSC_FE"  },
+	};
+	u8 rx[64];
+	int i, j, ret, pos = 0;
+
+	if (!panel)
+		return -ENODEV;
+	if (panel->state.cur_state != PANEL_STATE_NORMAL)
+		return -EBUSY;
+
+	mutex_lock(&panel->op_lock);
+	panel_oc_snapshot_stock_locked(panel);
+
+	ret = panel_set_key(panel, 3, true);
+	if (ret) {
+		mutex_unlock(&panel->op_lock);
+		return ret;
+	}
+
+	pos += scnprintf(buf + pos, PAGE_SIZE - pos,
+			"panel=%02X%02X%02X mode=%s\n",
+			panel->panel_data.id[0], panel->panel_data.id[1],
+			panel->panel_data.id[2], panel->oc_mode_name);
+
+	for (i = 0; i < ARRAY_SIZE(regs); i++) {
+		memset(rx, 0, sizeof(rx));
+		ret = panel_rx_nbytes(panel, DSI_PKT_TYPE_RD,
+				rx, regs[i].reg, 0, regs[i].len);
+		pos += scnprintf(buf + pos, PAGE_SIZE - pos,
+				"0x%02X %-7s:", regs[i].reg, regs[i].name);
+		if (ret != regs[i].len) {
+			pos += scnprintf(buf + pos, PAGE_SIZE - pos, " <err:%d>\n", ret);
+			continue;
+		}
+		for (j = 0; j < regs[i].len; j++)
+			pos += scnprintf(buf + pos, PAGE_SIZE - pos, " %02X", rx[j]);
+		pos += scnprintf(buf + pos, PAGE_SIZE - pos, "\n");
+	}
+
+	panel_set_key(panel, 3, false);
+	mutex_unlock(&panel->op_lock);
+	return pos;
+}
+static DEVICE_ATTR(oc_ddic_dump, S_IRUGO, oc_ddic_dump_show, NULL);
+
+static ssize_t oc_ddic_cmd_show(struct device *dev,
+		struct device_attribute *attr, char *buf)
+{
+	struct panel_device *panel = dev_get_drvdata(dev);
+	u32 inst_mhz = 0;
+	u32 avg_mhz;
+
+	if (!panel)
+		return -ENODEV;
+
+	avg_mhz = decon_oc_get_te_millihz(&inst_mhz);
+	return scnprintf(buf, PAGE_SIZE,
+		"usage: <key:0..3> <f7:0|1> <gpara_hex> <reg_hex> [data_hex ...]\n"
+		"last: %s\nte_avg=%u.%03uHz te_inst=%u.%03uHz\n",
+		panel->oc_last_cmd[0] ? panel->oc_last_cmd : "none",
+		avg_mhz / 1000U, avg_mhz % 1000U,
+		inst_mhz / 1000U, inst_mhz % 1000U);
+}
+
+static ssize_t oc_ddic_cmd_store(struct device *dev,
+		struct device_attribute *attr, const char *buf, size_t count)
+{
+	struct panel_device *panel = dev_get_drvdata(dev);
+	char kbuf[256];
+	char *p, *tok;
+	unsigned int key_lvl, do_f7, gpara, reg_val, byte_val;
+	u8 payload[65];
+	int plen = 0;
+	int ret = 0, off_ret;
+	const u8 update[] = { 0xF7, 0x03 };
+
+	if (!panel)
+		return -ENODEV;
+	if (panel->state.cur_state != PANEL_STATE_NORMAL)
+		return -EBUSY;
+	if (count >= sizeof(kbuf))
+		return -EINVAL;
+
+	memcpy(kbuf, buf, count);
+	kbuf[count] = '\0';
+	p = strim(kbuf);
+
+	tok = strsep(&p, " \t");
+	if (!tok || kstrtouint(tok, 0, &key_lvl) || key_lvl > 3)
+		return -EINVAL;
+
+	tok = strsep(&p, " \t");
+	if (!tok || kstrtouint(tok, 0, &do_f7) || do_f7 > 1)
+		return -EINVAL;
+
+	tok = strsep(&p, " \t");
+	if (!tok || kstrtouint(tok, 16, &gpara) || gpara > 0xFF)
+		return -EINVAL;
+
+	tok = strsep(&p, " \t");
+	if (!tok || kstrtouint(tok, 16, &reg_val) || reg_val > 0xFF)
+		return -EINVAL;
+
+	payload[plen++] = (u8)reg_val;
+	while ((tok = strsep(&p, " \t")) != NULL) {
+		if (!*tok)
+			continue;
+		if (plen >= (int)sizeof(payload))
+			return -E2BIG;
+		if (kstrtouint(tok, 16, &byte_val) || byte_val > 0xFF)
+			return -EINVAL;
+		payload[plen++] = (u8)byte_val;
+	}
+
+	mutex_lock(&panel->op_lock);
+	panel_oc_snapshot_stock_locked(panel);
+
+	if (key_lvl > 0) {
+		ret = panel_set_key(panel, (int)key_lvl, true);
+		if (ret)
+			goto out_unlock;
+	}
+
+	if (gpara != 0) {
+		u8 gp[2] = { 0xB0, (u8)gpara };
+
+		ret = panel_oc_mipi_write(panel, gp, ARRAY_SIZE(gp));
+	}
+	if (!ret)
+		ret = panel_oc_mipi_write(panel, payload, plen);
+	if (!ret && do_f7)
 		ret = panel_oc_mipi_write(panel, update, ARRAY_SIZE(update));
 
-	/* Always try to close the Samsung level-2 key. */
-	off_ret = panel_oc_mipi_write(panel, key_off, ARRAY_SIZE(key_off));
-	if (!ret && off_ret)
-		ret = off_ret;
+	if (key_lvl > 0) {
+		off_ret = panel_set_key(panel, (int)key_lvl, false);
+		if (!ret && off_ret)
+			ret = off_ret;
+	}
 
 	if (!ret) {
-		panel->oc_refresh_selector = (u8)selector;
-		panel->oc_te_window_start_ns = 0;
-		panel->oc_te_frames = 0;
-		panel->oc_te_rate_millihz = 0;
-		panel_info("PANEL:INFO:%s:D14015 selector=0x%02X\n",
-			__func__, selector);
+		strlcpy(panel->oc_mode_name, "custom", sizeof(panel->oc_mode_name));
+		scnprintf(panel->oc_last_cmd, sizeof(panel->oc_last_cmd),
+			"key=%u f7=%u gp=0x%02X reg=0x%02X len=%d",
+			key_lvl, do_f7, gpara, reg_val, plen - 1);
+		decon_oc_set_target_fps(90);
+		panel_oc_reset_meters(panel);
+		panel_oc_arm_revert(panel);
+		panel_info("PANEL:INFO:%s:%s\n", __func__, panel->oc_last_cmd);
 	}
 
 out_unlock:
 	mutex_unlock(&panel->op_lock);
-	if (ret)
-		return ret;
-
-	return count;
+	return ret ? ret : count;
 }
-
-static DEVICE_ATTR(oc_refresh_sel, S_IRUGO | S_IWUSR,
-		oc_refresh_sel_show, oc_refresh_sel_store);
+static DEVICE_ATTR(oc_ddic_cmd, S_IRUGO | S_IWUSR,
+		oc_ddic_cmd_show, oc_ddic_cmd_store);
 static struct common_panel_info *panel_detect(struct panel_device *panel);
 
 #ifdef CONFIG_SUPPORT_DOZE
@@ -806,13 +1317,20 @@ int panel_probe(struct panel_device *panel)
 		return -ENODEV;
 	}
 
-	/* EXYNOS8895-D14015-REFRESH-LAB-V3 */
-	if (panel_oc_is_d14015(panel)) {
-		ret = device_create_file(&panel->lcd->dev, &dev_attr_oc_refresh_sel);
-		if (ret)
-			panel_err("PANEL:ERR:%s:failed to create oc_refresh_sel (%d)\n",
-				__func__, ret);
-	}
+	/* EXYNOS8895-S6E3HA6-DISPLAY-OC-90HZ */
+	INIT_DELAYED_WORK(&panel->oc_revert_work, panel_oc_revert_work_fn);
+	panel->oc_auto_revert_sec = 15;
+	strlcpy(panel->oc_mode_name, "stock", sizeof(panel->oc_mode_name));
+	if (device_create_file(&panel->lcd->dev, &dev_attr_oc_refresh_sel))
+		panel_err("PANEL:ERR:%s:failed to create oc_refresh_sel\n", __func__);
+	if (device_create_file(&panel->lcd->dev, &dev_attr_oc_refresh_mode))
+		panel_err("PANEL:ERR:%s:failed to create oc_refresh_mode\n", __func__);
+	if (device_create_file(&panel->lcd->dev, &dev_attr_oc_auto_revert_sec))
+		panel_err("PANEL:ERR:%s:failed to create oc_auto_revert_sec\n", __func__);
+	if (device_create_file(&panel->lcd->dev, &dev_attr_oc_ddic_dump))
+		panel_err("PANEL:ERR:%s:failed to create oc_ddic_dump\n", __func__);
+	if (device_create_file(&panel->lcd->dev, &dev_attr_oc_ddic_cmd))
+		panel_err("PANEL:ERR:%s:failed to create oc_ddic_cmd\n", __func__);
 
 	ret = mdnie_probe(panel, info->mdnie_tune);
 	if (unlikely(ret)) {
@@ -866,6 +1384,7 @@ static int panel_sleep_in(struct panel_device *panel)
 			goto do_exit;
 		case PANEL_STATE_NORMAL:
 		case PANEL_STATE_ALPM:
+			cancel_delayed_work(&panel->oc_revert_work);
 			mdnie_disable(&panel->mdnie);
 			ret = panel_display_off(panel);
 			if (unlikely(ret < 0)) {
@@ -1021,11 +1540,12 @@ retry_sleep_out:
 	}
 	state->cur_state = PANEL_STATE_NORMAL;
 	panel->ktime_panel_on = ktime_get();
-	/* EXYNOS8895-D14015-REFRESH-LAB-V3: stock selector at boot */
+	/* EXYNOS8895-S6E3HA6-DISPLAY-OC-90HZ: stock 60Hz on wake/boot */
+	cancel_delayed_work(&panel->oc_revert_work);
 	panel->oc_refresh_selector = 0x00;
-	panel->oc_te_window_start_ns = 0;
-	panel->oc_te_frames = 0;
-	panel->oc_te_rate_millihz = 0;
+	strlcpy(panel->oc_mode_name, "stock", sizeof(panel->oc_mode_name));
+	decon_oc_set_target_fps(60);
+	panel_oc_reset_meters(panel);
 #ifdef CONFIG_SUPPORT_HMD
 	if (state->hmd_on == PANEL_HMD_ON) {
 		panel_info("PANEK:INFO:%s:hmd was on, setting hmd on seq\n", __func__);

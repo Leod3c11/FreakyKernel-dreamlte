@@ -123,9 +123,11 @@ static void dpu_bts_find_max_disp_freq(struct decon_device *decon,
 
 	if (decon->dt.out_type == DECON_OUT_DP)
 		op_fps = decon->lcd_info->fps;
+	else if (decon->lcd_info && decon->lcd_info->fps > op_fps)
+		op_fps = decon->lcd_info->fps;
 
 	/* 1.1: 10% margin, 1000: for KHZ, 1: for raising to a unit */
-	resol_clock = decon->lcd_info->xres * decon->lcd_info->yres *
+	resol_clock = (u64)decon->lcd_info->xres * decon->lcd_info->yres *
 		op_fps * 11 / 10 / 1000 + 1;
 	decon->bts.resol_clk = resol_clock;
 
@@ -415,9 +417,13 @@ void dpu_bts_init(struct decon_device *decon)
 		 *               1.1(10% margin) x comp_ratio(1/3 DSC) / 2(2PPC) /
 		 *		1000(for KHZ) + 1(for raising to a unit)
 		 */
+		u64 init_fps = LCD_REFRESH_RATE;
+
+		if (decon->lcd_info && decon->lcd_info->fps > init_fps)
+			init_fps = decon->lcd_info->fps;
 		decon->bts.resol_clk = (u32)((u64)decon->lcd_info->xres *
 				(u64)decon->lcd_info->yres *
-				LCD_REFRESH_RATE * 11 / 10 / 1000 + 1);
+				init_fps * 11 / 10 / 1000 + 1);
 	}
 	DPU_DEBUG_BTS("[Init: D%d] resol clock = %d Khz\n",
 		decon->id, decon->bts.resol_clk);

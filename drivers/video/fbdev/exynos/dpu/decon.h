@@ -1201,6 +1201,17 @@ struct decon_device {
 	struct decon_update_regs up;
 	struct decon_vsync vsync;
 	struct decon_fsync fsync;
+
+	/* EXYNOS8895-DPU-DISPLAY-OC: physical TE IRQ meter & runtime target fps */
+	u64 oc_te_last_ns;
+	u64 oc_te_period_ns;
+	u64 oc_te_win_start_ns;
+	u32 oc_te_win_frames;
+	u32 oc_te_inst_millihz;
+	u32 oc_te_avg_millihz;
+	u64 oc_te_irq_count;
+	u32 oc_target_fps;
+
 	struct decon_lcd *lcd_info;
 	struct decon_win_update win_up;
 	struct decon_hiber hiber;
@@ -1372,6 +1383,9 @@ int decon_create_fsync_thread(struct decon_device *decon);
 void decon_destroy_fsync_thread(struct decon_device *decon);
 int decon_create_psr_info(struct decon_device *decon);
 void decon_destroy_psr_info(struct decon_device *decon);
+void decon_oc_reset_te_meter(void);
+u32 decon_oc_get_te_millihz(u32 *inst_millihz);
+void decon_oc_set_target_fps(u32 fps);
 
 /* DECON to writeback interface functions */
 int decon_wb_register_irq(struct decon_device *decon);

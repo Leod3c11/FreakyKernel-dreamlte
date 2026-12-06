@@ -20,6 +20,7 @@
 #include <linux/videodev2.h>
 #include <media/v4l2-subdev.h>
 #include <linux/exynos-wd.h>
+#include <linux/math64.h>
 
 #include "decon.h"
 #include "dsim.h"
@@ -510,6 +511,50 @@ static irqreturn_t decon_ext_irq_handler(int irq, void *dev_id)
 	DPU_EVENT_LOG(DPU_EVT_TE_INTERRUPT, &decon->sd, timestamp);
 	spin_lock(&decon->slock);
 
+	/* EXYNOS8895-DPU-DISPLAY-OC: measure real physical panel TE GPIO period */
+	{
+		u64 now_ns = (u64)ktime_to_ns(timestamp);
+		u64 last_ns = decon->oc_te_last_ns;
+
+		decon->oc_te_irq_count++;
+		if (last_ns && now_ns > last_ns) {
+			u64 period_ns = now_ns - last_ns;
+
+			/* Accept 10 Hz .. 240 Hz; gaps >100 ms indicate hibernation/blank */
+			if (period_ns >= 4166666ULL && period_ns <= 100000000ULL) {
+				u32 inst = (u32)div64_u64(1000000000000ULL, period_ns);
+
+				decon->oc_te_period_ns = period_ns;
+				decon->oc_te_inst_millihz = inst;
+				if (!decon->oc_te_win_start_ns) {
+					decon->oc_te_win_start_ns = last_ns;
+					decon->oc_te_win_frames = 1;
+				} else {
+					decon->oc_te_win_frames++;
+					if (decon->oc_te_win_frames >= 16) {
+						u64 elapsed = now_ns - decon->oc_te_win_start_ns;
+
+						if (elapsed)
+							decon->oc_te_avg_millihz = (u32)div64_u64(
+								(u64)decon->oc_te_win_frames *
+								1000000000000ULL, elapsed);
+						decon->oc_te_win_start_ns = now_ns;
+						decon->oc_te_win_frames = 0;
+					}
+				}
+				if (!decon->oc_te_avg_millihz)
+					decon->oc_te_avg_millihz = inst;
+			} else {
+				decon->oc_te_win_start_ns = now_ns;
+				decon->oc_te_win_frames = 0;
+			}
+		} else {
+			decon->oc_te_win_start_ns = now_ns;
+			decon->oc_te_win_frames = 0;
+		}
+		decon->oc_te_last_ns = now_ns;
+	}
+
 	if (decon->dt.trig_mode == DECON_SW_TRIG) {
 		decon_to_psr_info(decon, &psr);
 		decon_reg_set_trigger(decon->id, &psr, DECON_TRIG_ENABLE);
@@ -533,6 +578,61 @@ static irqreturn_t decon_ext_irq_handler(int irq, void *dev_id)
 
 	return IRQ_HANDLED;
 }
+
+void decon_oc_reset_te_meter(void)
+{
+	struct decon_device *decon = get_decon_drvdata(0);
+	unsigned long flags;
+
+	if (!decon)
+		return;
+
+	spin_lock_irqsave(&decon->slock, flags);
+	decon->oc_te_last_ns = 0;
+	decon->oc_te_period_ns = 0;
+	decon->oc_te_win_start_ns = 0;
+	decon->oc_te_win_frames = 0;
+	decon->oc_te_inst_millihz = 0;
+	decon->oc_te_avg_millihz = 0;
+	spin_unlock_irqrestore(&decon->slock, flags);
+}
+EXPORT_SYMBOL(decon_oc_reset_te_meter);
+
+u32 decon_oc_get_te_millihz(u32 *inst_millihz)
+{
+	struct decon_device *decon = get_decon_drvdata(0);
+	unsigned long flags;
+	u32 avg = 0, inst = 0;
+
+	if (!decon) {
+		if (inst_millihz)
+			*inst_millihz = 0;
+		return 0;
+	}
+
+	spin_lock_irqsave(&decon->slock, flags);
+	avg = decon->oc_te_avg_millihz;
+	inst = decon->oc_te_inst_millihz;
+	spin_unlock_irqrestore(&decon->slock, flags);
+
+	if (inst_millihz)
+		*inst_millihz = inst;
+	return avg ? avg : inst;
+}
+EXPORT_SYMBOL(decon_oc_get_te_millihz);
+
+void decon_oc_set_target_fps(u32 fps)
+{
+	struct decon_device *decon = get_decon_drvdata(0);
+
+	if (!decon || fps < 24 || fps > 120)
+		return;
+
+	decon->oc_target_fps = fps;
+	if (decon->lcd_info)
+		decon->lcd_info->fps = fps;
+}
+EXPORT_SYMBOL(decon_oc_set_target_fps);
 
 int decon_register_ext_irq(struct decon_device *decon)
 {
@@ -587,6 +687,84 @@ static ssize_t decon_show_vsync(struct device *dev,
 }
 static DEVICE_ATTR(vsync, S_IRUGO, decon_show_vsync, NULL);
 
+static ssize_t decon_show_refresh_diag(struct device *dev,
+		struct device_attribute *attr, char *buf)
+{
+	struct decon_device *decon = dev_get_drvdata(dev);
+	unsigned long flags;
+	u32 avg_mhz, inst_mhz;
+	u64 period_ns, irq_cnt;
+	u32 declared_fps = 0, hs_clk = 0, xres = 0, yres = 0;
+
+	if (!decon)
+		return -ENODEV;
+
+	spin_lock_irqsave(&decon->slock, flags);
+	avg_mhz = decon->oc_te_avg_millihz;
+	inst_mhz = decon->oc_te_inst_millihz;
+	period_ns = decon->oc_te_period_ns;
+	irq_cnt = decon->oc_te_irq_count;
+	spin_unlock_irqrestore(&decon->slock, flags);
+
+	if (decon->lcd_info) {
+		declared_fps = decon->lcd_info->fps;
+		hs_clk = decon->lcd_info->hs_clk;
+		xres = decon->lcd_info->xres;
+		yres = decon->lcd_info->yres;
+	}
+
+	return scnprintf(buf, PAGE_SIZE,
+		"te_avg=%u.%03uHz te_inst=%u.%03uHz period_ns=%llu te_irqs=%llu "
+		"te_irq_en=%d target_fps=%u declared_fps=%u hs_clk=%uMHz res=%ux%u\n",
+		avg_mhz / 1000U, avg_mhz % 1000U,
+		inst_mhz / 1000U, inst_mhz % 1000U,
+		(unsigned long long)period_ns,
+		(unsigned long long)irq_cnt,
+		decon->eint_status,
+		decon->oc_target_fps ? decon->oc_target_fps : declared_fps,
+		declared_fps, hs_clk, xres, yres);
+}
+static DEVICE_ATTR(refresh_diag, S_IRUGO, decon_show_refresh_diag, NULL);
+
+static ssize_t decon_show_oc_target_fps(struct device *dev,
+		struct device_attribute *attr, char *buf)
+{
+	struct decon_device *decon = dev_get_drvdata(dev);
+	u32 fps = 60;
+
+	if (!decon)
+		return -ENODEV;
+	if (decon->oc_target_fps)
+		fps = decon->oc_target_fps;
+	else if (decon->lcd_info)
+		fps = decon->lcd_info->fps;
+
+	return scnprintf(buf, PAGE_SIZE, "%u\n", fps);
+}
+
+static ssize_t decon_store_oc_target_fps(struct device *dev,
+		struct device_attribute *attr, const char *buf, size_t count)
+{
+	struct decon_device *decon = dev_get_drvdata(dev);
+	unsigned int fps;
+
+	if (!decon)
+		return -ENODEV;
+	if (kstrtouint(buf, 0, &fps))
+		return -EINVAL;
+	if (fps < 24 || fps > 120)
+		return -ERANGE;
+
+	decon->oc_target_fps = fps;
+	if (decon->lcd_info)
+		decon->lcd_info->fps = fps;
+
+	decon_info("DECON:DISPLAY-OC: target_fps=%u\n", fps);
+	return count;
+}
+static DEVICE_ATTR(oc_target_fps, S_IRUGO | S_IWUSR,
+		decon_show_oc_target_fps, decon_store_oc_target_fps);
+
 static int decon_vsync_thread(void *data)
 {
 	struct decon_device *decon = data;
@@ -620,6 +798,13 @@ int decon_create_vsync_thread(struct decon_device *decon)
 		return ret;
 	}
 
+	if (decon->id == 0) {
+		if (device_create_file(decon->dev, &dev_attr_refresh_diag))
+			decon_err("failed to create refresh_diag file\n");
+		if (device_create_file(decon->dev, &dev_attr_oc_target_fps))
+			decon_err("failed to create oc_target_fps file\n");
+	}
+
 	sprintf(name, "decon%d-vsync", decon->id);
 	decon->vsync.thread = kthread_run(decon_vsync_thread, decon, name);
 	if (IS_ERR_OR_NULL(decon->vsync.thread)) {
@@ -632,12 +817,20 @@ int decon_create_vsync_thread(struct decon_device *decon)
 	return 0;
 
 err:
+	if (decon->id == 0) {
+		device_remove_file(decon->dev, &dev_attr_refresh_diag);
+		device_remove_file(decon->dev, &dev_attr_oc_target_fps);
+	}
 	device_remove_file(decon->dev, &dev_attr_vsync);
 	return ret;
 }
 
 void decon_destroy_vsync_thread(struct decon_device *decon)
 {
+	if (decon->id == 0) {
+		device_remove_file(decon->dev, &dev_attr_refresh_diag);
+		device_remove_file(decon->dev, &dev_attr_oc_target_fps);
+	}
 	device_remove_file(decon->dev, &dev_attr_vsync);
 
 #if 0
