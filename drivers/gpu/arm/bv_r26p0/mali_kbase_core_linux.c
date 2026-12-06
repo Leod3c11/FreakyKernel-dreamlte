@@ -187,7 +187,8 @@ static mali_kbase_capability_def kbase_caps_table[MALI_KBASE_NUM_CAPS] = {
 	{ 11, 15 },             /* SYSTEM_MONITOR 	*/
 	{ 11, 25 },             /* JIT_PRESSURE_LIMIT	*/
 	{ 11,  2 },             /* MEM_GROW_ON_GPF	*/
-	{ 11,  2 }              /* MEM_PROTECTED	*/
+	{ 11,  2 },             /* MEM_PROTECTED	*/
+	{ 11, 22 }              /* JD_ATOM_V3		*/
 };
 
 /**

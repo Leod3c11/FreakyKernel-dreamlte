@@ -24,6 +24,7 @@
 #include <mali_kbase_defs.h>
 #include <linux/clk.h>
 #include "mali_kbase_config_platform.h"
+#include "mali_kbase_platform.h"
 #include "gpu_control.h"
 
 /*
@@ -54,11 +55,27 @@ static unsigned long get_gpu_clk_rate(struct kbase_device *kbdev,
 		void *gpu_clk_handle)
 {
 	struct exynos_context *platform = (struct exynos_context *)gpu_clk_handle;
+	unsigned long rate = 0;
 
 	if (!platform || !platform->g3d_cmu_cal_id)
 		return 0;
 
-	return gpu_get_cur_clock(platform);
+#ifdef CONFIG_MALI_RT_PM
+	if (platform->exynos_pm_domain) {
+		mutex_lock(&platform->exynos_pm_domain->access_lock);
+		if (!platform->dvs_is_enabled && gpu_is_power_on())
+			rate = gpu_get_cur_clock(platform);
+		mutex_unlock(&platform->exynos_pm_domain->access_lock);
+	} else
+#endif
+	if (gpu_is_power_on())
+		rate = gpu_get_cur_clock(platform);
+
+	if (!rate)
+		rate = platform->cur_clock ? platform->cur_clock :
+			platform->gpu_dvfs_start_clock;
+
+	return rate;
 }
 
 static int gpu_clk_notifier_register(struct kbase_device *kbdev,

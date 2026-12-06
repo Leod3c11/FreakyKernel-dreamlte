@@ -626,6 +626,8 @@ int kbase_device_populate_max_freq(struct kbase_device *kbdev)
 	 * this will be overridden by the highest operating point found
 	 */
 	core_props = &(kbdev->gpu_props.props.core_props);
+	if (core_props->gpu_freq_khz_max)
+		return 0;
 #ifdef GPU_FREQ_KHZ_MAX
 	core_props->gpu_freq_khz_max = GPU_FREQ_KHZ_MAX;
 #else

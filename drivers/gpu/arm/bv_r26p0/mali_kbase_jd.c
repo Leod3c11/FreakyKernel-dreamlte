@@ -1220,8 +1220,16 @@ int kbase_jd_submit(struct kbase_context *kctx,
 	struct kbase_device *kbdev;
 	u32 latest_flush;
 
-	bool jd_atom_is_v2 = (stride == sizeof(struct base_jd_atom_v2) ||
-	                      stride == offsetof(struct base_jd_atom_v2, renderpass_id));
+	bool supports_v3 = mali_kbase_supports_jd_atom_v3(kctx->api_version);
+	bool samsung_legacy_v2_pre_rp = !supports_v3 &&
+		(stride == (offsetof(struct base_jd_atom_v2, renderpass_id) + 16) ||
+		 stride == (offsetof(struct base_jd_atom_v2, renderpass_id) + 12));
+	bool samsung_legacy_v2_rp = !supports_v3 &&
+		(stride == (sizeof(struct base_jd_atom_v2) + 16));
+	bool jd_atom_is_v2 = (samsung_legacy_v2_pre_rp ||
+			      samsung_legacy_v2_rp ||
+			      stride == sizeof(struct base_jd_atom_v2) ||
+			      stride == offsetof(struct base_jd_atom_v2, renderpass_id));
 
 	/*
 	 * kbase_jd_submit isn't expected to fail and so all errors with the
@@ -1236,7 +1244,8 @@ int kbase_jd_submit(struct kbase_context *kctx,
 		return -EINVAL;
 	}
 
-	if (stride != offsetof(struct base_jd_atom_v2, renderpass_id) &&
+	if (!samsung_legacy_v2_pre_rp && !samsung_legacy_v2_rp &&
+		stride != offsetof(struct base_jd_atom_v2, renderpass_id) &&
 		stride != sizeof(struct base_jd_atom_v2) &&
 		stride != offsetof(struct base_jd_atom, renderpass_id) &&
 		stride != sizeof(struct base_jd_atom)) {
@@ -1254,8 +1263,15 @@ int kbase_jd_submit(struct kbase_context *kctx,
 		struct base_jd_fragment user_jc_incr;
 		struct kbase_jd_atom *katom;
 
+		memset(&user_atom, 0, sizeof(user_atom));
+
 		if (unlikely(jd_atom_is_v2)) {
-			if (copy_from_user(&user_atom.jc, user_addr, sizeof(struct base_jd_atom_v2)) != 0) {
+			size_t copy_len = (samsung_legacy_v2_pre_rp ||
+				stride == offsetof(struct base_jd_atom_v2, renderpass_id)) ?
+				offsetof(struct base_jd_atom_v2, renderpass_id) :
+				sizeof(struct base_jd_atom_v2);
+
+			if (copy_from_user(&user_atom.jc, user_addr, copy_len) != 0) {
 				dev_err(kbdev->dev,
 					"Invalid atom address %p passed to job_submit\n",
 					user_addr);
@@ -1275,7 +1291,8 @@ int kbase_jd_submit(struct kbase_context *kctx,
 			}
 		}
 
-		if (stride == offsetof(struct base_jd_atom_v2, renderpass_id)) {
+		if (samsung_legacy_v2_pre_rp ||
+		    stride == offsetof(struct base_jd_atom_v2, renderpass_id)) {
 			dev_dbg(kbdev->dev, "No renderpass ID: use 0\n");
 			user_atom.renderpass_id = 0;
 		} else {

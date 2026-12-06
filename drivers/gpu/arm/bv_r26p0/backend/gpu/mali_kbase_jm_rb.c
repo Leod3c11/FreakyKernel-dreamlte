@@ -1477,11 +1477,14 @@ bool kbase_backend_soft_hard_stop_slot(struct kbase_device *kbdev,
 	/* MALI_SEC_INTEGRATION */
 	if ((action & JS_COMMAND_SW_CAUSES_DISJOINT) ||
 			((action & JS_COMMAND_MASK) == JS_COMMAND_HARD_STOP)) {
-		int status, clock;
+		int status = 0, clock = 0;
 		struct exynos_context *platform = (struct exynos_context *)kbdev->platform_context;
 
-		status = cal_pd_status(platform->exynos_pm_domain->cal_pdid);
-		clock = gpu_get_cur_clock(platform);
+		if (platform) {
+			if (platform->exynos_pm_domain)
+				status = cal_pd_status(platform->exynos_pm_domain->cal_pdid);
+			clock = status ? gpu_get_cur_clock(platform) : platform->cur_clock;
+		}
 
 		printk("[%s] gpu power: %d clock: %d action: 0x%X", __func__, status, clock, action);
 	}

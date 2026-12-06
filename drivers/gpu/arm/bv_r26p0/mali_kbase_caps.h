@@ -37,6 +37,7 @@ typedef enum mali_kbase_cap {
 	MALI_KBASE_CAP_JIT_PRESSURE_LIMIT,
 	MALI_KBASE_CAP_MEM_GROW_ON_GPF,
 	MALI_KBASE_CAP_MEM_PROTECTED,
+	MALI_KBASE_CAP_JD_ATOM_V3,
 	MALI_KBASE_NUM_CAPS
 } mali_kbase_cap;
 
@@ -60,6 +61,11 @@ static inline bool mali_kbase_supports_mem_grow_on_gpf(unsigned long api_version
 static inline bool mali_kbase_supports_mem_protected(unsigned long api_version)
 {
 	return mali_kbase_supports_cap(api_version, MALI_KBASE_CAP_MEM_PROTECTED);
+}
+
+static inline bool mali_kbase_supports_jd_atom_v3(unsigned long api_version)
+{
+	return mali_kbase_supports_cap(api_version, MALI_KBASE_CAP_JD_ATOM_V3);
 }
 
 #endif	/* __KBASE_CAPS_H_ */

@@ -112,6 +112,8 @@ int gpu_get_cur_clock(struct exynos_context *platform)
 	if (!platform)
 		return -ENODEV;
 #ifdef CONFIG_CAL_IF
+	if (!gpu_is_power_on())
+		return platform->cur_clock;
 	return cal_dfs_get_rate(platform->g3d_cmu_cal_id);
 #else
 	return 0;

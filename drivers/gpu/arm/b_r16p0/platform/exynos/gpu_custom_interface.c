@@ -489,24 +489,32 @@ static ssize_t show_g3d_diag(struct device *dev,
 	struct exynos_context *platform = (struct exynos_context *)pkbdev->platform_context;
 	unsigned int m = 0, p = 0, s = 0;
 	unsigned int g3d_uv = 0, g3dm_uv = 0;
-	int step = -1, mif = 0, voltage = 0, cur_clk = 0;
+	unsigned long pll_rate = 0, core_rate = 0;
+	int step = -1, mif = 0, voltage = 0, cur_clk = 0, power = 0;
+
 	if (!platform)
 		return scnprintf(buf, PAGE_SIZE, "error=no_platform\n");
 	step = platform->step;
 	if (step >= 0 && step < platform->table_size)
 		mif = platform->table[step].mem_freq;
-	cal_g3d_get_pll_pms(&m, &p, &s);
-	cur_clk = gpu_get_cur_clock(platform);
+	power = gpu_control_is_power_on(pkbdev) > 0 ? 1 : 0;
+	if (power) {
+		cal_g3d_get_pll_pms(&m, &p, &s);
+		pll_rate = cal_g3d_get_pll_rate_exact();
+		core_rate = cal_g3d_get_core_rate_exact();
+		cur_clk = gpu_get_cur_clock(platform);
+	} else {
+		cur_clk = platform->cur_clock;
+	}
 	voltage = gpu_get_cur_voltage(platform);
 	if (cur_clk > 0)
 		exynos8895_g3d_get_effective_volt((unsigned int)cur_clk,
 						  &g3d_uv, &g3dm_uv);
 	return scnprintf(buf, PAGE_SIZE,
 		"power=%d dvfs=%d step=%d/%d driver=%d pll=%lu core=%lu PMS=%u/%u/%u voltage=%d g3dm_voltage=%u mif_request=%d tmu=%d force_lock=%d\n",
-		gpu_control_is_power_on(pkbdev) > 0 ? 1 : 0,
+		power,
 		platform->dvfs_status ? 1 : 0, step, platform->table_size,
-		cur_clk, cal_g3d_get_pll_rate_exact(),
-		cal_g3d_get_core_rate_exact(), m, p, s, voltage, g3dm_uv, mif,
+		cur_clk, pll_rate, core_rate, m, p, s, voltage, g3dm_uv, mif,
 		platform->tmu_status ? 1 : 0, exynos8895_g3d_force_clock_khz);
 }
 

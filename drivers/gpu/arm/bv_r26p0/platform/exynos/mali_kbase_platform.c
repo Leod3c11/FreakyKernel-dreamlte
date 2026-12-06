@@ -532,6 +532,11 @@ static int gpu_context_init(struct kbase_device *kbdev)
 	platform->ctx_vk_need_qos = false;
 #endif
 
+#ifdef CONFIG_MALI_EXYNOS_TRACE
+	if (gpu_trace_init(kbdev) != 0)
+		return -1;
+#endif
+
 	gpu_dvfs_update_config_data_from_dt(kbdev);
 #ifdef CONFIG_MALI_DVFS
 	gpu_dvfs_update_asv_table(kbdev);
@@ -542,11 +547,6 @@ static int gpu_context_init(struct kbase_device *kbdev)
 
 #if MALI_SEC_PROBE_TEST != 1
 	kbdev->vendor_callbacks = (struct kbase_vendor_callbacks *)gpu_get_callbacks();
-#endif
-
-#ifdef CONFIG_MALI_EXYNOS_TRACE
-	if (gpu_trace_init(kbdev) != 0)
-		return -1;
 #endif
 
 #ifdef CONFIG_MALI_ASV_CALIBRATION_SUPPORT
