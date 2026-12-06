@@ -14,6 +14,7 @@
 #include <linux/ioport.h>
 #include <linux/proc_fs.h>
 #include <linux/spinlock.h>
+#include <linux/mutex.h>
 #include <soc/samsung/cal-if.h>
 #if defined(CONFIG_SOC_EXYNOS8895)
 #include <soc/samsung/exynos8895-g3d-hardcoded.h>
@@ -692,6 +693,108 @@ static unsigned int exynos8895_g3d_find_init_level(unsigned int old_rate)
 	return best;
 }
 
+static int exynos8895_g3d_volt_offset_uv[EXYNOS8895_G3D_OPP_COUNT];
+static DEFINE_MUTEX(exynos8895_g3d_volt_lock);
+
+static int exynos8895_g3d_snap_uv(int uv)
+{
+	int step = (int)EXYNOS8895_G3D_VOLT_STEP_UV;
+
+	if (uv >= 0)
+		return ((uv + step / 2) / step) * step;
+	return -(((-uv + step / 2) / step) * step);
+}
+
+static void exynos8895_g3d_compute_slot_volts(unsigned int slot,
+					      unsigned int *g3d_uv,
+					      unsigned int *g3dm_uv)
+{
+	const struct exynos8895_g3d_hardcoded_opp *opp =
+		&exynos8895_g3d_opp_table[slot];
+	int offset = exynos8895_g3d_volt_offset_uv[slot];
+	int v_g3d;
+	int v_g3dm;
+
+	v_g3d = exynos8895_g3d_snap_uv((int)opp->voltage_uv + offset);
+	if (v_g3d < (int)EXYNOS8895_G3D_MIN_UV)
+		v_g3d = (int)EXYNOS8895_G3D_MIN_UV;
+	if (v_g3d > (int)EXYNOS8895_G3D_MAX_UV)
+		v_g3d = (int)EXYNOS8895_G3D_MAX_UV;
+
+	v_g3dm = exynos8895_g3d_snap_uv((int)opp->g3dm_voltage_uv + offset);
+	if (v_g3dm < v_g3d + (int)EXYNOS8895_G3D_VOLT_STEP_UV)
+		v_g3dm = v_g3d + (int)EXYNOS8895_G3D_VOLT_STEP_UV;
+	if (v_g3dm < (int)EXYNOS8895_G3DM_MIN_UV)
+		v_g3dm = (int)EXYNOS8895_G3DM_MIN_UV;
+	if (v_g3dm > (int)EXYNOS8895_G3DM_MAX_UV)
+		v_g3dm = (int)EXYNOS8895_G3DM_MAX_UV;
+
+	if (g3d_uv)
+		*g3d_uv = (unsigned int)v_g3d;
+	if (g3dm_uv)
+		*g3dm_uv = (unsigned int)v_g3dm;
+}
+
+static int exynos8895_g3d_sync_slot_volt_sram(unsigned int slot)
+{
+	struct fvmap_header *sram_hdr;
+	struct fvmap_header *shadow_hdr;
+	struct rate_volt_header *rv;
+	unsigned int domains;
+	unsigned int idx = EXYNOS8895_G3D_ACPM_INDEX;
+	unsigned int g3dm_idx = EXYNOS8895_G3DM_ACPM_INDEX;
+	unsigned int rv_bytes = sizeof(struct rate_volt) * EXYNOS8895_G3D_OPP_COUNT;
+	unsigned int g3d_uv = 0;
+	unsigned int g3dm_uv = 0;
+
+	if (slot >= EXYNOS8895_G3D_OPP_COUNT)
+		return -EINVAL;
+	if (!sram_fvmap_base)
+		return -ENODEV;
+
+	exynos8895_g3d_compute_slot_volts(slot, &g3d_uv, &g3dm_uv);
+
+	sram_hdr = sram_fvmap_base;
+	shadow_hdr = fvmap_base;
+	domains = cmucal_get_list_size(ACPM_VCLK_TYPE);
+
+	if (idx >= domains ||
+	    sram_hdr[idx].num_of_lv != EXYNOS8895_G3D_OPP_COUNT ||
+	    !sram_hdr[idx].o_ratevolt ||
+	    (unsigned int)sram_hdr[idx].o_ratevolt + rv_bytes > FVMAP_SIZE)
+		return -ENODEV;
+
+	rv = sram_fvmap_base + sram_hdr[idx].o_ratevolt;
+	rv->table[slot].volt = g3d_uv;
+
+	if (shadow_hdr &&
+	    shadow_hdr[idx].num_of_lv == EXYNOS8895_G3D_OPP_COUNT &&
+	    shadow_hdr[idx].o_ratevolt &&
+	    (unsigned int)shadow_hdr[idx].o_ratevolt + rv_bytes <= FVMAP_SIZE) {
+		rv = fvmap_base + shadow_hdr[idx].o_ratevolt;
+		rv->table[slot].volt = g3d_uv;
+	}
+
+	if (g3dm_idx < domains &&
+	    sram_hdr[g3dm_idx].num_of_lv == EXYNOS8895_G3D_OPP_COUNT &&
+	    sram_hdr[g3dm_idx].o_ratevolt &&
+	    (unsigned int)sram_hdr[g3dm_idx].o_ratevolt + rv_bytes <= FVMAP_SIZE) {
+		rv = sram_fvmap_base + sram_hdr[g3dm_idx].o_ratevolt;
+		rv->table[slot].volt = g3dm_uv;
+
+		if (shadow_hdr &&
+		    shadow_hdr[g3dm_idx].num_of_lv == EXYNOS8895_G3D_OPP_COUNT &&
+		    shadow_hdr[g3dm_idx].o_ratevolt &&
+		    (unsigned int)shadow_hdr[g3dm_idx].o_ratevolt + rv_bytes <= FVMAP_SIZE) {
+			rv = fvmap_base + shadow_hdr[g3dm_idx].o_ratevolt;
+			rv->table[slot].volt = g3dm_uv;
+		}
+	}
+
+	wmb();
+	return 0;
+}
+
 static int exynos8895_g3d_write_expanded_map(struct fvmap_header *h,
 					      unsigned int rv_off,
 					      unsigned int table_off,
@@ -712,9 +815,11 @@ static int exynos8895_g3d_write_expanded_map(struct fvmap_header *h,
 	for (i = 0; i < EXYNOS8895_G3D_OPP_COUNT; i++) {
 		const struct exynos8895_g3d_hardcoded_opp *opp =
 			&exynos8895_g3d_opp_table[i];
+		unsigned int g3d_uv = 0;
 
+		exynos8895_g3d_compute_slot_volts(i, &g3d_uv, NULL);
 		rv->table[i].rate = opp->clock_khz;
-		rv->table[i].volt = opp->voltage_uv;
+		rv->table[i].volt = g3d_uv;
 		table[i] = (unsigned char)i;
 		pll->pms[i] = pms_flags | EXYNOS8895_G3D_PACK_PMS(
 			opp->pll_m, opp->pll_p, opp->pll_s);
@@ -733,9 +838,11 @@ static void exynos8895_g3dm_write_expanded_map(unsigned int rv_off,
 	for (i = 0; i < EXYNOS8895_G3D_OPP_COUNT; i++) {
 		const struct exynos8895_g3d_hardcoded_opp *opp =
 			&exynos8895_g3d_opp_table[i];
+		unsigned int g3dm_uv = 0;
 
+		exynos8895_g3d_compute_slot_volts(i, NULL, &g3dm_uv);
 		rv->table[i].rate = opp->clock_khz;
-		rv->table[i].volt = opp->g3dm_voltage_uv;
+		rv->table[i].volt = g3dm_uv;
 		table[i] = (unsigned char)i;
 	}
 }
@@ -1188,6 +1295,179 @@ int exynos8895_g3d_sram_debug_dump(char *buf, unsigned int size)
 	return len;
 }
 EXPORT_SYMBOL_GPL(exynos8895_g3d_sram_debug_dump);
+
+static int exynos8895_g3d_find_slot(unsigned int clock_khz)
+{
+	unsigned int i;
+
+	for (i = 0; i < EXYNOS8895_G3D_OPP_COUNT; i++)
+		if (exynos8895_g3d_opp_table[i].clock_khz == clock_khz)
+			return (int)i;
+
+	return -EINVAL;
+}
+
+int exynos8895_g3d_set_volt_offset_uv(unsigned int clock_khz,
+				      int value_uv, bool absolute)
+{
+	int slot;
+	int delta_uv;
+	int snapped_delta;
+	int target_uv;
+	int ret;
+
+	slot = exynos8895_g3d_find_slot(clock_khz);
+	if (slot < 0)
+		return -EINVAL;
+
+	if (absolute) {
+		if (value_uv < (int)EXYNOS8895_G3D_MIN_UV ||
+		    value_uv > (int)EXYNOS8895_G3D_MAX_UV)
+			return -ERANGE;
+		delta_uv = value_uv - (int)exynos8895_g3d_opp_table[slot].voltage_uv;
+	} else {
+		delta_uv = value_uv;
+	}
+
+	if (delta_uv < -EXYNOS8895_G3D_VOLT_DELTA_MAX_UV ||
+	    delta_uv > EXYNOS8895_G3D_VOLT_DELTA_MAX_UV)
+		return -ERANGE;
+
+	snapped_delta = exynos8895_g3d_snap_uv(delta_uv);
+	target_uv = (int)exynos8895_g3d_opp_table[slot].voltage_uv + snapped_delta;
+	if (target_uv < (int)EXYNOS8895_G3D_MIN_UV)
+		target_uv = (int)EXYNOS8895_G3D_MIN_UV;
+	if (target_uv > (int)EXYNOS8895_G3D_MAX_UV)
+		target_uv = (int)EXYNOS8895_G3D_MAX_UV;
+	snapped_delta = target_uv - (int)exynos8895_g3d_opp_table[slot].voltage_uv;
+
+	mutex_lock(&exynos8895_g3d_volt_lock);
+	exynos8895_g3d_volt_offset_uv[slot] = snapped_delta;
+	ret = exynos8895_g3d_sync_slot_volt_sram((unsigned int)slot);
+	mutex_unlock(&exynos8895_g3d_volt_lock);
+
+	if (!ret) {
+		unsigned int g3d_uv = 0, g3dm_uv = 0;
+
+		exynos8895_g3d_get_effective_volt(clock_khz, &g3d_uv, &g3dm_uv);
+		pr_info("G3D V20 volt: %u kHz offset=%+d uV -> g3d=%u uV g3dm=%u uV\n",
+			clock_khz, snapped_delta, g3d_uv, g3dm_uv);
+	}
+
+	return ret;
+}
+EXPORT_SYMBOL_GPL(exynos8895_g3d_set_volt_offset_uv);
+
+int exynos8895_g3d_set_all_volt_offset_uv(int delta_uv)
+{
+	unsigned int i;
+	int snapped_delta;
+	int ret = 0;
+
+	if (delta_uv < -EXYNOS8895_G3D_VOLT_DELTA_MAX_UV ||
+	    delta_uv > EXYNOS8895_G3D_VOLT_DELTA_MAX_UV)
+		return -ERANGE;
+
+	snapped_delta = exynos8895_g3d_snap_uv(delta_uv);
+
+	mutex_lock(&exynos8895_g3d_volt_lock);
+	for (i = 0; i < EXYNOS8895_G3D_OPP_COUNT; i++) {
+		int target_uv = (int)exynos8895_g3d_opp_table[i].voltage_uv + snapped_delta;
+
+		if (target_uv < (int)EXYNOS8895_G3D_MIN_UV)
+			target_uv = (int)EXYNOS8895_G3D_MIN_UV;
+		if (target_uv > (int)EXYNOS8895_G3D_MAX_UV)
+			target_uv = (int)EXYNOS8895_G3D_MAX_UV;
+
+		exynos8895_g3d_volt_offset_uv[i] =
+			target_uv - (int)exynos8895_g3d_opp_table[i].voltage_uv;
+		ret = exynos8895_g3d_sync_slot_volt_sram(i);
+		if (ret)
+			break;
+	}
+	mutex_unlock(&exynos8895_g3d_volt_lock);
+
+	if (!ret)
+		pr_info("G3D V20 volt: all OPPs offset=%+d uV applied\n", snapped_delta);
+
+	return ret;
+}
+EXPORT_SYMBOL_GPL(exynos8895_g3d_set_all_volt_offset_uv);
+
+void exynos8895_g3d_reset_volt_offsets(void)
+{
+	unsigned int i;
+
+	mutex_lock(&exynos8895_g3d_volt_lock);
+	for (i = 0; i < EXYNOS8895_G3D_OPP_COUNT; i++) {
+		exynos8895_g3d_volt_offset_uv[i] = 0;
+		exynos8895_g3d_sync_slot_volt_sram(i);
+	}
+	mutex_unlock(&exynos8895_g3d_volt_lock);
+
+	pr_info("G3D V20 volt: all OPP offsets reset to default\n");
+}
+EXPORT_SYMBOL_GPL(exynos8895_g3d_reset_volt_offsets);
+
+int exynos8895_g3d_get_effective_volt(unsigned int clock_khz,
+				      unsigned int *g3d_uv,
+				      unsigned int *g3dm_uv)
+{
+	int slot = exynos8895_g3d_find_slot(clock_khz);
+
+	if (slot < 0)
+		return -EINVAL;
+
+	mutex_lock(&exynos8895_g3d_volt_lock);
+	exynos8895_g3d_compute_slot_volts((unsigned int)slot, g3d_uv, g3dm_uv);
+	mutex_unlock(&exynos8895_g3d_volt_lock);
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(exynos8895_g3d_get_effective_volt);
+
+int exynos8895_g3d_volt_table_dump(char *buf, unsigned int size)
+{
+	unsigned int i;
+	unsigned int len = 0;
+
+	if (!buf || !size)
+		return -EINVAL;
+
+	len += scnprintf(buf + len, size - len,
+		"# G3D voltage table (range: -%d..+%d mV, step: 6.25 mV, clamp: %u..%u mV)\n"
+		"# Usage: '<kHz> <+/-mV>' | '<kHz> =<mV>' | 'all <+/-mV>' | 'reset'\n"
+		"slot freq_khz base_mv offset_mv eff_mv g3dm_mv eff_uv g3dm_uv\n",
+		EXYNOS8895_G3D_VOLT_DELTA_MAX_UV / 1000,
+		EXYNOS8895_G3D_VOLT_DELTA_MAX_UV / 1000,
+		EXYNOS8895_G3D_MIN_UV / 1000U,
+		EXYNOS8895_G3D_MAX_UV / 1000U);
+
+	mutex_lock(&exynos8895_g3d_volt_lock);
+	for (i = 0; i < EXYNOS8895_G3D_OPP_COUNT && len < size; i++) {
+		unsigned int base_uv = exynos8895_g3d_opp_table[i].voltage_uv;
+		int off_uv = exynos8895_g3d_volt_offset_uv[i];
+		unsigned int abs_off = (unsigned int)(off_uv < 0 ? -off_uv : off_uv);
+		unsigned int g3d_uv = 0;
+		unsigned int g3dm_uv = 0;
+
+		exynos8895_g3d_compute_slot_volts(i, &g3d_uv, &g3dm_uv);
+		len += scnprintf(buf + len, size - len,
+			"%2u %7u %4u.%02u %c%3u.%02u %4u.%02u %4u.%02u %7u %7u\n",
+			i,
+			exynos8895_g3d_opp_table[i].clock_khz,
+			base_uv / 1000U, (base_uv % 1000U) / 10U,
+			off_uv < 0 ? '-' : '+',
+			abs_off / 1000U, (abs_off % 1000U) / 10U,
+			g3d_uv / 1000U, (g3d_uv % 1000U) / 10U,
+			g3dm_uv / 1000U, (g3dm_uv % 1000U) / 10U,
+			g3d_uv, g3dm_uv);
+	}
+	mutex_unlock(&exynos8895_g3d_volt_lock);
+
+	return len;
+}
+EXPORT_SYMBOL_GPL(exynos8895_g3d_volt_table_dump);
 
 #endif
 

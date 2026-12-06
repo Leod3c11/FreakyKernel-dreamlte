@@ -49,6 +49,8 @@ extern unsigned long cal_g3d_get_pll_rate_exact(void);
 extern unsigned long cal_g3d_get_core_rate_exact(void);
 extern int cal_g3d_get_pll_pms(unsigned int *m, unsigned int *p, unsigned int *s);
 extern int exynos8895_g3d_sram_debug_dump(char *buf, unsigned int size);
+extern int exynos8895_g3d_force_clock_khz;
+static bool g3d_manual_clock_active;
 #endif
 
 int gpu_pmqos_dvfs_min_lock(int level)
@@ -172,6 +174,11 @@ static ssize_t set_clock(struct device *dev, struct device_attribute *attr, cons
 	if (!platform)
 		return -ENODEV;
 
+#if defined(CONFIG_SOC_EXYNOS8895)
+	if (exynos8895_g3d_force_clock_khz > 0)
+		return -EBUSY;
+#endif
+
 	ret = kstrtoint(buf, 0, &clk);
 	if (ret) {
 		GPU_LOG(DVFS_WARNING, DUMMY, 0u, 0u, "%s: invalid value\n", __func__);
@@ -209,6 +216,9 @@ static ssize_t set_clock(struct device *dev, struct device_attribute *attr, cons
 			pm_ref_held = false;
 		}
 		cur_state = false;
+#if defined(CONFIG_SOC_EXYNOS8895)
+		g3d_manual_clock_active = false;
+#endif
 		return count;
 	}
 
@@ -298,6 +308,9 @@ static ssize_t set_clock(struct device *dev, struct device_attribute *attr, cons
 	}
 
 	cur_state = true;
+#if defined(CONFIG_SOC_EXYNOS8895)
+	g3d_manual_clock_active = true;
+#endif
 	GPU_LOG(DVFS_WARNING, DUMMY, 0u, 0u,
 		"G3D hardcoded manual: request=%u actual=%d voltage=%d power=%d\n",
 		clk, gpu_get_cur_clock(platform), gpu_get_cur_voltage(platform),
@@ -339,6 +352,9 @@ manual_fail:
 	if (prev_policy)
 		kbase_pm_set_policy(pkbdev, prev_policy);
 	cur_state = false;
+#if defined(CONFIG_SOC_EXYNOS8895)
+	g3d_manual_clock_active = false;
+#endif
 	return ret;
 }
 
@@ -472,27 +488,395 @@ static ssize_t show_g3d_diag(struct device *dev,
 {
 	struct exynos_context *platform = (struct exynos_context *)pkbdev->platform_context;
 	unsigned int m = 0, p = 0, s = 0;
-	int step = -1, mif = 0, voltage = 0;
+	unsigned int g3d_uv = 0, g3dm_uv = 0;
+	int step = -1, mif = 0, voltage = 0, cur_clk = 0;
 	if (!platform)
 		return scnprintf(buf, PAGE_SIZE, "error=no_platform\n");
 	step = platform->step;
 	if (step >= 0 && step < platform->table_size)
 		mif = platform->table[step].mem_freq;
 	cal_g3d_get_pll_pms(&m, &p, &s);
+	cur_clk = gpu_get_cur_clock(platform);
 	voltage = gpu_get_cur_voltage(platform);
+	if (cur_clk > 0)
+		exynos8895_g3d_get_effective_volt((unsigned int)cur_clk,
+						  &g3d_uv, &g3dm_uv);
 	return scnprintf(buf, PAGE_SIZE,
-		"power=%d dvfs=%d step=%d/%d driver=%d pll=%lu core=%lu PMS=%u/%u/%u voltage=%d mif_request=%d tmu=%d\n",
+		"power=%d dvfs=%d step=%d/%d driver=%d pll=%lu core=%lu PMS=%u/%u/%u voltage=%d g3dm_voltage=%u mif_request=%d tmu=%d force_lock=%d\n",
 		gpu_control_is_power_on(pkbdev) > 0 ? 1 : 0,
 		platform->dvfs_status ? 1 : 0, step, platform->table_size,
-		gpu_get_cur_clock(platform), cal_g3d_get_pll_rate_exact(),
-		cal_g3d_get_core_rate_exact(), m, p, s, voltage, mif,
-		platform->tmu_status ? 1 : 0);
+		cur_clk, cal_g3d_get_pll_rate_exact(),
+		cal_g3d_get_core_rate_exact(), m, p, s, voltage, g3dm_uv, mif,
+		platform->tmu_status ? 1 : 0, exynos8895_g3d_force_clock_khz);
 }
 
 static ssize_t show_g3d_sram(struct device *dev,
 		struct device_attribute *attr, char *buf)
 {
 	return exynos8895_g3d_sram_debug_dump(buf, PAGE_SIZE);
+}
+
+static int exynos8895_parse_mv_or_uv(const char *s, int *out_uv)
+{
+	int sign = 1;
+	unsigned long int_part = 0;
+	unsigned long frac_uv = 0;
+	unsigned long scale = 100;
+	bool has_digits = false;
+	bool has_dot = false;
+
+	if (!s || !out_uv)
+		return -EINVAL;
+
+	while (*s == ' ' || *s == '\t')
+		s++;
+
+	if (*s == '-') {
+		sign = -1;
+		s++;
+	} else if (*s == '+') {
+		s++;
+	}
+
+	while (*s >= '0' && *s <= '9') {
+		has_digits = true;
+		int_part = int_part * 10UL + (unsigned long)(*s - '0');
+		if (int_part > 2000000UL)
+			return -ERANGE;
+		s++;
+	}
+
+	if (!has_digits)
+		return -EINVAL;
+
+	if (*s == '.') {
+		has_dot = true;
+		s++;
+		if (*s < '0' || *s > '9')
+			return -EINVAL;
+		while (*s >= '0' && *s <= '9') {
+			if (scale > 0) {
+				frac_uv += (unsigned long)(*s - '0') * scale;
+				scale /= 10UL;
+			}
+			s++;
+		}
+	}
+
+	while (*s == ' ' || *s == '\t' || *s == '\n' || *s == '\r')
+		s++;
+
+	if (*s != '\0')
+		return -EINVAL;
+
+	if (!has_dot && int_part > 2000UL) {
+		*out_uv = sign * (int)int_part;
+		return 0;
+	}
+
+	if (int_part > 2000UL)
+		return -ERANGE;
+
+	*out_uv = sign * (int)(int_part * 1000UL + frac_uv);
+	return 0;
+}
+
+static void exynos8895_sync_mali_volt_table(struct exynos_context *platform)
+{
+	int i;
+
+	if (!platform || !platform->table)
+		return;
+
+	for (i = 0; i < platform->table_size; i++) {
+		unsigned int g3d_uv = 0;
+
+		if (!exynos8895_g3d_get_effective_volt(
+				(unsigned int)platform->table[i].clock,
+				&g3d_uv, NULL))
+			platform->table[i].voltage = (int)g3d_uv;
+	}
+}
+
+static ssize_t show_g3d_volt_table(struct device *dev,
+		struct device_attribute *attr, char *buf)
+{
+	return exynos8895_g3d_volt_table_dump(buf, PAGE_SIZE);
+}
+
+static ssize_t set_g3d_volt_table(struct device *dev,
+		struct device_attribute *attr, const char *buf, size_t count)
+{
+	struct exynos_context *platform =
+		(struct exynos_context *)pkbdev->platform_context;
+	char line[64];
+	char tok1[32], tok2[32], extra[16];
+	size_t len;
+	unsigned int freq_khz = 0;
+	int value_uv = 0;
+	bool absolute = false;
+	const char *val_str;
+	int ret;
+
+	if (!platform)
+		return -ENODEV;
+
+	len = min(count, sizeof(line) - 1);
+	memcpy(line, buf, len);
+	line[len] = '\0';
+	while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r' ||
+			   line[len - 1] == ' ' || line[len - 1] == '\t'))
+		line[--len] = '\0';
+
+	if (!len)
+		return -EINVAL;
+
+	if (!strcmp(line, "reset")) {
+		exynos8895_g3d_reset_volt_offsets();
+		exynos8895_sync_mali_volt_table(platform);
+		gpu_control_reapply_cur_voltage(pkbdev, 0);
+		return count;
+	}
+
+	if (sscanf(line, "%31s %31s %15s", tok1, tok2, extra) != 2)
+		return -EINVAL;
+
+	if (!strcmp(tok1, "all")) {
+		ret = exynos8895_parse_mv_or_uv(tok2, &value_uv);
+		if (ret)
+			return ret;
+		ret = exynos8895_g3d_set_all_volt_offset_uv(value_uv);
+		if (ret)
+			return ret;
+		exynos8895_sync_mali_volt_table(platform);
+		gpu_control_reapply_cur_voltage(pkbdev, 0);
+		return count;
+	}
+
+	if (kstrtouint(tok1, 0, &freq_khz))
+		return -EINVAL;
+	if (freq_khz > 0 && freq_khz < 10000U)
+		freq_khz *= 1000U;
+
+	if (tok2[0] == '=') {
+		absolute = true;
+		val_str = tok2 + 1;
+	} else {
+		val_str = tok2;
+	}
+
+	ret = exynos8895_parse_mv_or_uv(val_str, &value_uv);
+	if (ret)
+		return ret;
+
+	ret = exynos8895_g3d_set_volt_offset_uv(freq_khz, value_uv, absolute);
+	if (ret)
+		return ret;
+
+	exynos8895_sync_mali_volt_table(platform);
+	gpu_control_reapply_cur_voltage(pkbdev, freq_khz);
+	return count;
+}
+
+static DEFINE_MUTEX(exynos8895_g3d_force_lock_mutex);
+#ifdef CONFIG_MALI_PM_QOS
+static struct pm_qos_request exynos8895_g3d_force_mif_qos;
+
+static void exynos8895_g3d_force_mif_set(unsigned int clock_khz)
+{
+	const struct exynos8895_g3d_hardcoded_opp *opp =
+		exynos8895_hc_find_g3d(clock_khz);
+	unsigned int mif = opp ? opp->mem_freq : 0;
+
+	if (!mif)
+		return;
+
+	if (!pm_qos_request_active(&exynos8895_g3d_force_mif_qos))
+		pm_qos_add_request(&exynos8895_g3d_force_mif_qos,
+				   PM_QOS_BUS_THROUGHPUT, mif);
+	else
+		pm_qos_update_request(&exynos8895_g3d_force_mif_qos, mif);
+}
+
+static void exynos8895_g3d_force_mif_remove(void)
+{
+	if (pm_qos_request_active(&exynos8895_g3d_force_mif_qos))
+		pm_qos_remove_request(&exynos8895_g3d_force_mif_qos);
+}
+#endif
+
+static ssize_t show_g3d_force_clock(struct device *dev,
+		struct device_attribute *attr, char *buf)
+{
+	return scnprintf(buf, PAGE_SIZE, "%d\n",
+			 exynos8895_g3d_force_clock_khz);
+}
+
+static ssize_t set_g3d_force_clock(struct device *dev,
+		struct device_attribute *attr, const char *buf, size_t count)
+{
+	struct exynos_context *platform =
+		(struct exynos_context *)pkbdev->platform_context;
+	static bool force_active;
+	static bool force_pm_ref;
+	static const struct kbase_pm_policy *prev_policy;
+	static bool prev_tmu_status = true;
+#ifdef CONFIG_MALI_DVFS
+	static bool prev_dvfs_status = true;
+#endif
+	const struct kbase_pm_policy *const *policy_list;
+	int policy_count, i, ret, level;
+	int clk = 0;
+	int old_clk;
+	bool was_active;
+
+	if (!platform)
+		return -ENODEV;
+
+	if (sysfs_streq("off", buf) || sysfs_streq("0", buf)) {
+		clk = 0;
+	} else {
+		if (kstrtoint(buf, 0, &clk) || clk < 0)
+			return -EINVAL;
+		if (clk > 0 && clk < 10000)
+			clk *= 1000;
+	}
+
+	mutex_lock(&exynos8895_g3d_force_lock_mutex);
+
+	if (clk == 0) {
+		if (!force_active) {
+			exynos8895_g3d_force_clock_khz = 0;
+			mutex_unlock(&exynos8895_g3d_force_lock_mutex);
+			return count;
+		}
+
+		exynos8895_g3d_force_clock_khz = 0;
+		if (prev_policy)
+			kbase_pm_set_policy(pkbdev, prev_policy);
+		platform->tmu_status = prev_tmu_status;
+#ifdef CONFIG_MALI_PM_QOS
+		exynos8895_g3d_force_mif_remove();
+#endif
+#ifdef CONFIG_MALI_DVFS
+		if (!platform->dvfs_status && prev_dvfs_status)
+			gpu_dvfs_on_off(true);
+#endif
+		if (force_pm_ref) {
+			kbase_pm_context_idle(pkbdev);
+			force_pm_ref = false;
+		}
+		force_active = false;
+		pr_info("G3D V20 force_clock: unlocked, normal DVFS/TMU/PM restored\n");
+		mutex_unlock(&exynos8895_g3d_force_lock_mutex);
+		return count;
+	}
+
+	if (g3d_manual_clock_active) {
+		mutex_unlock(&exynos8895_g3d_force_lock_mutex);
+		return -EBUSY;
+	}
+
+	level = gpu_dvfs_get_level(clk);
+	if (level < 0) {
+		mutex_unlock(&exynos8895_g3d_force_lock_mutex);
+		return -EINVAL;
+	}
+
+	was_active = force_active;
+	old_clk = exynos8895_g3d_force_clock_khz;
+
+	if (!was_active) {
+		prev_tmu_status = platform->tmu_status;
+#ifdef CONFIG_MALI_DVFS
+		prev_dvfs_status = platform->dvfs_status;
+#endif
+		prev_policy = kbase_pm_get_policy(pkbdev);
+
+		policy_count = kbase_pm_list_policies(&policy_list);
+		for (i = 0; i < policy_count; i++) {
+			if (sysfs_streq(policy_list[i]->name, "always_on")) {
+				kbase_pm_set_policy(pkbdev, policy_list[i]);
+				break;
+			}
+		}
+
+		if (!force_pm_ref) {
+			int retry;
+
+			kbase_pm_context_active(pkbdev);
+			force_pm_ref = true;
+			for (retry = 0; retry < 100; retry++) {
+				if (gpu_control_is_power_on(pkbdev) > 0)
+					break;
+				usleep_range(1000, 2000);
+			}
+			if (gpu_control_is_power_on(pkbdev) <= 0) {
+				ret = -EIO;
+				goto force_fail;
+			}
+		}
+
+		platform->tmu_status = false;
+#ifdef CONFIG_MALI_DVFS
+		if (platform->dvfs_status) {
+			ret = gpu_dvfs_on_off(false);
+			if (ret)
+				goto force_fail;
+		}
+#endif
+	}
+
+	exynos8895_g3d_force_clock_khz = clk;
+	platform->step = level;
+#ifdef CONFIG_MALI_PM_QOS
+	exynos8895_g3d_force_mif_set((unsigned int)clk);
+#endif
+
+	ret = gpu_set_target_clk_vol(clk, false);
+	if (ret)
+		goto force_fail;
+
+	force_active = true;
+	{
+		unsigned int g3d_uv = 0, g3dm_uv = 0;
+
+		exynos8895_g3d_get_effective_volt((unsigned int)clk,
+						  &g3d_uv, &g3dm_uv);
+		pr_warn("G3D V20 force_clock: LOCKED at %d kHz (actual=%d pll=%lu g3d=%u uV g3dm=%u uV, DVFS/TMU/PM bypassed)\n",
+			clk, gpu_get_cur_clock(platform),
+			cal_g3d_get_pll_rate_exact(), g3d_uv, g3dm_uv);
+	}
+	mutex_unlock(&exynos8895_g3d_force_lock_mutex);
+	return count;
+
+force_fail:
+	if (was_active) {
+		exynos8895_g3d_force_clock_khz = old_clk;
+#ifdef CONFIG_MALI_PM_QOS
+		if (old_clk > 0)
+			exynos8895_g3d_force_mif_set((unsigned int)old_clk);
+#endif
+	} else {
+		exynos8895_g3d_force_clock_khz = 0;
+#ifdef CONFIG_MALI_PM_QOS
+		exynos8895_g3d_force_mif_remove();
+#endif
+		platform->tmu_status = prev_tmu_status;
+#ifdef CONFIG_MALI_DVFS
+		if (!platform->dvfs_status && prev_dvfs_status)
+			gpu_dvfs_on_off(true);
+#endif
+		if (force_pm_ref) {
+			kbase_pm_context_idle(pkbdev);
+			force_pm_ref = false;
+		}
+		if (prev_policy)
+			kbase_pm_set_policy(pkbdev, prev_policy);
+		force_active = false;
+	}
+	mutex_unlock(&exynos8895_g3d_force_lock_mutex);
+	return ret;
 }
 
 static ssize_t show_pll_pms(struct device *dev, struct device_attribute *attr, char *buf)
@@ -1740,6 +2124,8 @@ DEVICE_ATTR(pll_pms, S_IRUGO, show_pll_pms, NULL);
 DEVICE_ATTR(g3d_diag, S_IRUGO, show_g3d_diag, NULL);
 DEVICE_ATTR(soc_profile, S_IRUGO, show_soc_profile, NULL);
 DEVICE_ATTR(g3d_sram, S_IRUGO, show_g3d_sram, NULL);
+DEVICE_ATTR(g3d_volt_table, S_IRUGO|S_IWUSR, show_g3d_volt_table, set_g3d_volt_table);
+DEVICE_ATTR(g3d_force_clock, S_IRUGO|S_IWUSR, show_g3d_force_clock, set_g3d_force_clock);
 #endif
 DEVICE_ATTR(vol, S_IRUGO, show_vol, NULL);
 DEVICE_ATTR(power_state, S_IRUGO, show_power_state, NULL);
@@ -2336,6 +2722,14 @@ int gpu_create_sysfs_file(struct device *dev)
 		GPU_LOG(DVFS_ERROR, DUMMY, 0u, 0u, "couldn't create sysfs file [g3d_sram]\n");
 		goto out;
 	}
+	if (device_create_file(dev, &dev_attr_g3d_volt_table)) {
+		GPU_LOG(DVFS_ERROR, DUMMY, 0u, 0u, "couldn't create sysfs file [g3d_volt_table]\n");
+		goto out;
+	}
+	if (device_create_file(dev, &dev_attr_g3d_force_clock)) {
+		GPU_LOG(DVFS_ERROR, DUMMY, 0u, 0u, "couldn't create sysfs file [g3d_force_clock]\n");
+		goto out;
+	}
 #endif
 
 	if (device_create_file(dev, &dev_attr_vol)) {
@@ -2531,6 +2925,8 @@ void gpu_remove_sysfs_file(struct device *dev)
 	device_remove_file(dev, &dev_attr_soc_profile);
 #endif
 	device_remove_file(dev, &dev_attr_g3d_sram);
+	device_remove_file(dev, &dev_attr_g3d_volt_table);
+	device_remove_file(dev, &dev_attr_g3d_force_clock);
 #endif
 	device_remove_file(dev, &dev_attr_vol);
 	device_remove_file(dev, &dev_attr_power_state);

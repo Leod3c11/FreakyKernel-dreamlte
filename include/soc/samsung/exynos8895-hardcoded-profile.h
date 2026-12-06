@@ -22,7 +22,7 @@
 #include <linux/string.h>
 #include <linux/types.h>
 
-#define EXYNOS8895_HC_PROFILE_VERSION 19U
+#define EXYNOS8895_HC_PROFILE_VERSION 20U
 
 enum exynos8895_hc_domain_id {
 	EXYNOS8895_HC_MIF = 0,
@@ -119,7 +119,7 @@ struct exynos8895_hc_domain_desc {
 
 #define EXYNOS8895_G3D_ACPM_INDEX        4U
 #define EXYNOS8895_G3DM_ACPM_INDEX       8U
-#define EXYNOS8895_G3D_OPP_COUNT         11U
+#define EXYNOS8895_G3D_OPP_COUNT         15U
 #define EXYNOS8895_G3D_STOCK_FVMAP_COUNT 9U
 #define EXYNOS8895_G3D_MAX_SOURCE_OPPS    20U
 #define EXYNOS8895_G3D_DYNAMIC_FVMAP_V12  1U
@@ -130,6 +130,7 @@ struct exynos8895_hc_domain_desc {
 /* EXYNOS8895-G3D-PERSISTENT-RAMLOG-V17 */
 /* EXYNOS8895-G3D-SYSFS-CRASHLOG-V18 */
 /* EXYNOS8895-G3D-PAIRED-G3DM-P4-V19 */
+/* EXYNOS8895-G3D-15LV-VOLT-FORCELOCK-V20 */
 #define EXYNOS8895_G3D_AUTONOMOUS_MAX_KHZ 702000U
 /* EXYNOS8895-G3D-BRINGUP-GATE-V13 */
 #define EXYNOS8895_HC_G3D_OPP_COUNT      EXYNOS8895_G3D_OPP_COUNT
@@ -138,9 +139,11 @@ struct exynos8895_hc_domain_desc {
 #define EXYNOS8895_G3D_PLL_FIN_KHZ       26000U
 #define EXYNOS8895_G3D_PLL_SFR_LO        0x0140U
 #define EXYNOS8895_G3D_MIN_UV            450000U
-#define EXYNOS8895_G3D_MAX_UV            900000U
+#define EXYNOS8895_G3D_MAX_UV            1050000U
 #define EXYNOS8895_G3DM_MIN_UV           450000U
-#define EXYNOS8895_G3DM_MAX_UV           950000U
+#define EXYNOS8895_G3DM_MAX_UV           1056250U
+#define EXYNOS8895_G3D_VOLT_STEP_UV      6250U
+#define EXYNOS8895_G3D_VOLT_DELTA_MAX_UV 150000
 #define EXYNOS8895_G3D_START_KHZ         260000U
 #define EXYNOS8895_G3D_HIGHSPEED_KHZ     455000U
 
@@ -172,21 +175,26 @@ struct exynos8895_g3d_hardcoded_opp {
 static const struct exynos8895_g3d_hardcoded_opp
 exynos8895_g3d_opp_table[EXYNOS8895_G3D_OPP_COUNT] = {
 	/*
-	 * EXYNOS8895-G3D-PAIRED-G3DM-P4-V19
+	 * EXYNOS8895-G3D-15LV-VOLT-FORCELOCK-V20
 	 *
-	 * Native expanded ACPM/FVMap table for BOTH dvfs_g3d (domain 4) and
-	 * dvs_g3dm (domain 8, GPU SRAM rail).
+	 * Native 15-level expanded ACPM/FVMap table for BOTH dvfs_g3d (domain 4)
+	 * and dvs_g3dm (domain 8, GPU SRAM rail), spanning 260 MHz .. 1066 MHz.
 	 *
 	 * Every OC row above 572 MHz uses P=4 (Fpfd=6.5 MHz, matching stock
 	 * PLL_1052X lock time and low jitter) with exact integer kHz rates
 	 * (26000 * M / (P * 2^S)) and 6.25 mV S2MPS17 steps, keeping
 	 * VDD_G3DM = VDD_G3D + 6.25 mV as in Samsung's stock ASV curve.
 	 *
-	 * Autonomous default ceiling starts at 702 MHz (+28.6% over stock
-	 * 546 MHz), while 754 / 806 / 845 MHz can be unlocked at runtime via
-	 * dvfs_max_lock or g3d_runtime_max.
+	 * Autonomous boot ceiling stays safe at 702 MHz; higher levels up to
+	 * 1066 MHz can be tested via g3d_runtime_max, dvfs_max_lock, or locked
+	 * unconditionally via g3d_force_clock, with per-OPP voltage tuning via
+	 * g3d_volt_table (-150..+150 mV).
 	 */
 	/* clock    ACPM    g3d_uV  g3dm_uV   M   P  S min max stay  MIF      little big INT */
+	{1066000, 1066000, 962500, 968750, 164,  4, 0, 44, 65, 1, 1794000, 0, 0, 400000 },
+	{1001000, 1001000, 937500, 943750, 154,  4, 0, 44, 65, 1, 1794000, 0, 0, 400000 },
+	{ 949000,  949000, 912500, 918750, 146,  4, 0, 44, 65, 1, 1794000, 0, 0, 400000 },
+	{ 897000,  897000, 887500, 893750, 138,  4, 0, 44, 65, 1, 1794000, 0, 0, 400000 },
 	{ 845000,  845000, 868750, 875000, 130,  4, 0, 44, 65, 1, 1794000, 0, 0, 400000 },
 	{ 806000,  806000, 837500, 843750, 124,  4, 0, 43, 65, 1, 1794000, 0, 0, 400000 },
 	{ 754000,  754000, 800000, 806250, 116,  4, 0, 42, 65, 1, 1794000, 0, 0, 400000 },
@@ -341,10 +349,11 @@ static const struct exynos8895_hc_simple_opp exynos8895_hc_disp_levels[] = {
 };
 
 static const struct exynos8895_hc_simple_opp exynos8895_hc_g3dm_levels[] = {
-	{ 845000, 875000 }, { 806000, 843750 }, { 754000, 806250 },
-	{ 702000, 768750 }, { 650000, 731250 }, { 572000, 687500 },
-	{ 546000, 668750 }, { 455000, 656250 }, { 385000, 650000 },
-	{ 338000, 643750 }, { 260000, 643750 },
+	{ 1066000, 968750 }, { 1001000, 943750 }, { 949000, 918750 },
+	{  897000, 893750 }, {  845000, 875000 }, { 806000, 843750 },
+	{  754000, 806250 }, {  702000, 768750 }, { 650000, 731250 },
+	{  572000, 687500 }, {  546000, 668750 }, { 455000, 656250 },
+	{  385000, 650000 }, {  338000, 643750 }, { 260000, 643750 },
 };
 
 static const struct exynos8895_hc_simple_opp exynos8895_hc_cp_levels[] = {
@@ -449,11 +458,12 @@ static const struct exynos8895_hc_pll exynos8895_hc_cpucl1_plls[] = {
 };
 
 static const struct exynos8895_hc_pll_pms exynos8895_hc_g3d_pms[] = {
+	{164,4,0},{154,4,0},{146,4,0},{138,4,0},
 	{130,4,0},{124,4,0},{116,4,0},{108,4,0},{100,4,0},
 	{176,4,1},{168,4,1},{140,4,1},{385,13,1},{104,4,1},{160,4,2},
 };
 static const struct exynos8895_hc_pll exynos8895_hc_g3d_plls[] = {
-	{ 0xa3800140, 0x0468, 11, 11, exynos8895_hc_g3d_pms },
+	{ 0xa3800140, 0x0468, 15, 15, exynos8895_hc_g3d_pms },
 };
 
 /* ------------------------------------------------------------------------- */
@@ -499,7 +509,7 @@ exynos8895_hc_domains[EXYNOS8895_HC_DOMAIN_COUNT] = {
 	},
 	[EXYNOS8895_HC_G3D] = {
 		"dvfs_g3d", NULL, "vdd_g3d", 4,
-		260000, 845000, 260000, 845000,
+		260000, 1066000, 260000, 1066000,
 		EXYNOS8895_G3D_OPP_COUNT, NULL,
 		ARRAY_SIZE(exynos8895_hc_g3d_members), exynos8895_hc_g3d_members,
 		ARRAY_SIZE(exynos8895_hc_g3d_plls), exynos8895_hc_g3d_plls,
@@ -528,7 +538,7 @@ exynos8895_hc_domains[EXYNOS8895_HC_DOMAIN_COUNT] = {
 	},
 	[EXYNOS8895_HC_G3DM] = {
 		"dvs_g3dm", NULL, NULL, 8,
-		260000, 845000, 260000, 845000,
+		260000, 1066000, 260000, 1066000,
 		ARRAY_SIZE(exynos8895_hc_g3dm_levels), exynos8895_hc_g3dm_levels,
 		ARRAY_SIZE(exynos8895_hc_g3dm_members), exynos8895_hc_g3dm_members,
 		0, NULL, 0, 0, EXYNOS8895_HC_TRANS_ACPM, EXYNOS8895_HC_OWNER_HARDCODED, true, true, true,

@@ -35,6 +35,9 @@
 #ifdef CONFIG_CAL_IF
 #include <soc/samsung/cal-if.h>
 #endif
+#if defined(CONFIG_SOC_EXYNOS8895)
+#include <soc/samsung/exynos8895-g3d-hardcoded.h>
+#endif
 #ifdef CONFIG_OF
 #include <linux/of.h>
 #endif
@@ -591,8 +594,95 @@ int gpu_asv_calibration_start(void)
 
 int gpu_get_cur_voltage(struct exynos_context *platform)
 {
+	if (!platform)
+		return 0;
+
+#if defined(CONFIG_SOC_EXYNOS8895)
+	{
+		unsigned int g3d_uv = 0;
+		int cur_clk = platform->cur_clock;
+
+		if (cur_clk <= 0 && platform->table &&
+		    platform->step >= 0 && platform->step < platform->table_size)
+			cur_clk = platform->table[platform->step].clock;
+
+		if (cur_clk > 0 &&
+		    !exynos8895_g3d_get_effective_volt((unsigned int)cur_clk,
+						       &g3d_uv, NULL))
+			return (int)g3d_uv;
+	}
+#endif
+	if (platform->table &&
+	    platform->step >= 0 && platform->step < platform->table_size)
+		return platform->table[platform->step].voltage;
+
 	return 0;
 }
+
+#if defined(CONFIG_SOC_EXYNOS8895)
+int gpu_control_reapply_cur_voltage(struct kbase_device *kbdev,
+				    unsigned int modified_clock_khz)
+{
+	struct exynos_context *platform;
+	int cur_clk;
+	int cur_lvl;
+	int bounce_lvl;
+	int bounce_clk;
+	int ret = 0;
+
+	if (!kbdev || !kbdev->platform_context)
+		return -ENODEV;
+
+	platform = (struct exynos_context *)kbdev->platform_context;
+	if (!platform->g3d_cmu_cal_id || !platform->table || platform->table_size < 2)
+		return 0;
+
+	mutex_lock(&platform->gpu_clock_lock);
+	if (platform->dvs_is_enabled || !platform->power_status) {
+		mutex_unlock(&platform->gpu_clock_lock);
+		return 0;
+	}
+
+#ifdef CONFIG_MALI_RT_PM
+	if (platform->exynos_pm_domain)
+		mutex_lock(&platform->exynos_pm_domain->access_lock);
+
+	if (!gpu_is_power_on())
+		goto out_unlock_pd;
+#endif
+
+	cur_clk = (int)cal_dfs_get_rate(platform->g3d_cmu_cal_id);
+	if (cur_clk <= 0)
+		cur_clk = platform->cur_clock;
+
+	if (modified_clock_khz && (unsigned int)cur_clk != modified_clock_khz)
+		goto out_unlock_pd;
+
+	cur_lvl = gpu_dvfs_get_level(cur_clk);
+	if (cur_lvl < 0)
+		goto out_unlock_pd;
+
+	/* Prefer bouncing to one step lower (never higher) so ACPM reprograms PMIC. */
+	if (cur_lvl + 1 < platform->table_size)
+		bounce_lvl = cur_lvl + 1;
+	else
+		bounce_lvl = cur_lvl - 1;
+
+	bounce_clk = platform->table[bounce_lvl].clock;
+	ret = cal_dfs_set_rate(platform->g3d_cmu_cal_id, bounce_clk);
+	if (!ret)
+		ret = cal_dfs_set_rate(platform->g3d_cmu_cal_id, cur_clk);
+	platform->cur_clock = (int)cal_dfs_get_rate(platform->g3d_cmu_cal_id);
+
+out_unlock_pd:
+#ifdef CONFIG_MALI_RT_PM
+	if (platform->exynos_pm_domain)
+		mutex_unlock(&platform->exynos_pm_domain->access_lock);
+#endif
+	mutex_unlock(&platform->gpu_clock_lock);
+	return ret;
+}
+#endif
 int *get_mif_table(int *size)
 {
 	return NULL;

@@ -35,6 +35,7 @@ extern struct kbase_device *pkbdev;
 
 #if defined(CONFIG_SOC_EXYNOS8895)
 int exynos8895_g3d_runtime_max_khz = EXYNOS8895_G3D_AUTONOMOUS_MAX_KHZ;
+int exynos8895_g3d_force_clock_khz;
 #endif
 
 static int gpu_check_target_clock(struct exynos_context *platform, int clock)
@@ -42,6 +43,23 @@ static int gpu_check_target_clock(struct exynos_context *platform, int clock)
 	int target_clock = clock;
 
 	DVFS_ASSERT(platform);
+
+#if defined(CONFIG_SOC_EXYNOS8895)
+	/*
+	 * EXYNOS8895-G3D-FORCE-CLOCK-V20
+	 *
+	 * Unconditional test lock: overrides DVFS, governor, runtime_max,
+	 * min/max locks, and TMU until explicitly released with echo 0.
+	 */
+	if (exynos8895_g3d_force_clock_khz > 0) {
+		int force_lvl = gpu_dvfs_get_level(exynos8895_g3d_force_clock_khz);
+
+		if (force_lvl >= 0) {
+			platform->step = force_lvl;
+			return exynos8895_g3d_force_clock_khz;
+		}
+	}
+#endif
 
 	if (gpu_dvfs_get_level(target_clock) < 0)
 		return -1;
@@ -54,7 +72,7 @@ static int gpu_check_target_clock(struct exynos_context *platform, int clock)
 	/*
 	 * EXYNOS8895-G3D-RUNTIME-CEILING-V16
 	 *
-	 * Boot conservatively at 546 MHz, but allow the ceiling to be raised
+	 * Boot conservatively at 702 MHz, but allow the ceiling to be raised
 	 * at runtime through g3d_runtime_max. DVFS and TMU remain enabled.
 	 */
 	if (target_clock > exynos8895_g3d_runtime_max_khz)
@@ -320,6 +338,11 @@ int gpu_dvfs_clock_lock(gpu_dvfs_lock_command lock_command, gpu_dvfs_lock_type l
 
 	DVFS_ASSERT(platform);
 
+#if defined(CONFIG_SOC_EXYNOS8895)
+	if (exynos8895_g3d_force_clock_khz > 0)
+		return 0;
+#endif
+
 	if (!platform->dvfs_status)
 		return 0;
 
@@ -468,6 +491,11 @@ int gpu_dvfs_on_off(bool enable)
 	struct exynos_context *platform = (struct exynos_context *)kbdev->platform_context;
 
 	DVFS_ASSERT(platform);
+
+#if defined(CONFIG_SOC_EXYNOS8895)
+	if (enable && exynos8895_g3d_force_clock_khz > 0)
+		return -EBUSY;
+#endif
 
 	if (enable && !platform->dvfs_status) {
 		mutex_lock(&platform->gpu_dvfs_handler_lock);

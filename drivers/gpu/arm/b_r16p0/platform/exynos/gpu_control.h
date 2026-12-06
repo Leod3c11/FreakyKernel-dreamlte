@@ -50,6 +50,10 @@ int gpu_is_power_on(void);
 int gpu_power_init(struct kbase_device *kbdev);
 int gpu_get_cur_voltage(struct exynos_context *platform);
 int gpu_get_cur_clock(struct exynos_context *platform);
+#if defined(CONFIG_SOC_EXYNOS8895)
+int gpu_control_reapply_cur_voltage(struct kbase_device *kbdev,
+				    unsigned int modified_clock_khz);
+#endif
 int gpu_is_clock_on(void);
 int gpu_register_dump(void);
 int gpu_clock_init(struct kbase_device *kbdev);

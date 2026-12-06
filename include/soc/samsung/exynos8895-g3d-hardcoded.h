@@ -29,6 +29,14 @@ int exynos8895_g3d_hardcoded_apply(void);
 bool exynos8895_g3d_hardcoded_active(void);
 bool exynos8895_g3d_hardcoded_sync_cal(void);
 int exynos8895_g3d_sram_debug_dump(char *buf, unsigned int size);
+int exynos8895_g3d_set_volt_offset_uv(unsigned int clock_khz,
+				      int value_uv, bool absolute);
+int exynos8895_g3d_set_all_volt_offset_uv(int delta_uv);
+void exynos8895_g3d_reset_volt_offsets(void);
+int exynos8895_g3d_get_effective_volt(unsigned int clock_khz,
+				      unsigned int *g3d_uv,
+				      unsigned int *g3dm_uv);
+int exynos8895_g3d_volt_table_dump(char *buf, unsigned int size);
 
 enum exynos8895_g3d_persist_stage {
 	EXYNOS8895_G3D_PERSIST_BOOT = 1,

@@ -39,6 +39,9 @@
 #include <linux/oom.h>
 
 extern struct kbase_device *pkbdev;
+#if defined(CONFIG_SOC_EXYNOS8895)
+extern int exynos8895_g3d_force_clock_khz;
+#endif
 
 #if defined (CONFIG_EXYNOS_THERMAL) && defined(CONFIG_GPU_THERMAL)
 static void gpu_tmu_normal_work(struct kbase_device *kbdev)
@@ -63,6 +66,11 @@ static int gpu_tmu_notifier(struct notifier_block *notifier,
 
 	if (!platform)
 		return -ENODEV;
+
+#if defined(CONFIG_SOC_EXYNOS8895)
+	if (exynos8895_g3d_force_clock_khz > 0)
+		return NOTIFY_OK;
+#endif
 
 	if (!platform->tmu_status)
 		return NOTIFY_OK;
