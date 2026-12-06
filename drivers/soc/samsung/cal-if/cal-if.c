@@ -4,7 +4,6 @@
 #include <soc/samsung/ect_parser.h>
 #include <soc/samsung/cal-if.h>
 #if defined(CONFIG_SOC_EXYNOS8895)
-#include <soc/samsung/exynos-pmu.h>
 #include <soc/samsung/exynos8895-g3d-hardcoded.h>
 #endif
 
@@ -215,17 +214,6 @@ unsigned long cal_dfs_cached_get_rate(unsigned int id)
 	return ret;
 }
 
-#if defined(CONFIG_SOC_EXYNOS8895)
-static bool exynos8895_g3d_pd_is_on(void)
-{
-	unsigned int val = 0;
-
-	if (exynos_pmu_read(0x40E4, &val))
-		return cal_pd_status(0xB1380008U) > 0;
-	return (val & 0xFU) == 0xFU;
-}
-#endif
-
 unsigned long cal_dfs_get_rate(unsigned int id)
 {
 	int ret;
@@ -237,14 +225,6 @@ unsigned long cal_dfs_get_rate(unsigned int id)
 		const struct exynos8895_g3d_hardcoded_opp *opp;
 		unsigned int mux_id;
 		unsigned long core_rate;
-
-		/*
-		 * Never touch CMU_G3D MMIO while PD_G3D is power-gated; an
-		 * unclocked read causes an AXI hang / SError during probe or
-		 * runtime suspend (e.g. Mali r26p0 clk_rate_trace_manager_init).
-		 */
-		if (!exynos8895_g3d_pd_is_on())
-			return 0;
 
 		/*
 		 * Report the clock that actually feeds G3D, not merely PLL_G3D.
@@ -280,8 +260,6 @@ unsigned long cal_g3d_get_pll_rate_exact(void)
 {
 	unsigned int pll_id;
 
-	if (!exynos8895_g3d_pd_is_on())
-		return 0;
 	pll_id = cmucal_get_id("PLL_G3D");
 	if (pll_id == INVALID_CLK_ID)
 		return 0;
@@ -293,8 +271,6 @@ unsigned long cal_g3d_get_core_rate_exact(void)
 {
 	unsigned int mux_id;
 
-	if (!exynos8895_g3d_pd_is_on())
-		return 0;
 	mux_id = cmucal_get_id("MUX_CLK_G3D_BUSD");
 	if (mux_id == INVALID_CLK_ID)
 		return 0;
@@ -310,8 +286,6 @@ int cal_g3d_get_pll_pms(unsigned int *m, unsigned int *p, unsigned int *s)
 
 	if (!m || !p || !s)
 		return -EINVAL;
-	if (!exynos8895_g3d_pd_is_on())
-		return -EAGAIN;
 	pll_id = cmucal_get_id("PLL_G3D");
 	if (pll_id == INVALID_CLK_ID)
 		return -ENODEV;

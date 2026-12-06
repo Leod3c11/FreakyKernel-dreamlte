@@ -26,25 +26,16 @@ static struct regmap *pmureg;
  */
 int exynos_pmu_read(unsigned int offset, unsigned int *val)
 {
-	if (IS_ERR_OR_NULL(pmureg))
-		return -ENODEV;
-
 	return regmap_read(pmureg, offset, val);
 }
 
 int exynos_pmu_write(unsigned int offset, unsigned int val)
 {
-	if (IS_ERR_OR_NULL(pmureg))
-		return -ENODEV;
-
 	return regmap_write(pmureg, offset, val);
 }
 
 int exynos_pmu_update(unsigned int offset, unsigned int mask, unsigned int val)
 {
-	if (IS_ERR_OR_NULL(pmureg))
-		return -ENODEV;
-
 	return regmap_update_bits(pmureg, offset, mask, val);
 }
 

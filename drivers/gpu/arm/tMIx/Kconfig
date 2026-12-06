@@ -61,10 +61,6 @@ config MALI_TMIX_R16P0
 	depends on MALI_TMIX
 	bool "Bifrost r16p0 driver"
 
-config MALI_TMIX_R26P0
-	depends on MALI_TMIX
-	bool "Bifrost r26p0 driver"
-
 endchoice
 
 if MALI_TMIX_R0P0
@@ -89,8 +85,4 @@ endif
 
 if MALI_TMIX_R16P0
 source "drivers/gpu/arm/b_r16p0/Kconfig"
-endif
-
-if MALI_TMIX_R26P0
-source "drivers/gpu/arm/bv_r26p0/Kconfig"
 endif
