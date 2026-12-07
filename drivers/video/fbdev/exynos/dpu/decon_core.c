@@ -18,6 +18,7 @@
 #include <linux/io.h>
 #include <linux/fb.h>
 #include <linux/delay.h>
+#include <linux/math64.h>
 #include <linux/clk-provider.h>
 #include <linux/console.h>
 #include <linux/dma-buf.h>
@@ -3744,6 +3745,18 @@ static int decon_acquire_window(struct decon_device *decon, int idx)
 		win->videomode.vsync_len = lcd_info->vsa;
 		win->videomode.xres = lcd_info->xres;
 		win->videomode.yres = lcd_info->yres;
+		if (decon->dt.out_type == DECON_OUT_DSI && lcd_info->fps > 60) {
+			u64 htotal = (u64)lcd_info->xres + lcd_info->hbp +
+				     lcd_info->hfp + lcd_info->hsa;
+			u64 vtotal = (u64)lcd_info->yres + lcd_info->vbp +
+				     lcd_info->vfp + lcd_info->vsa;
+			u64 div = htotal * vtotal * lcd_info->fps;
+
+			win->videomode.refresh = lcd_info->fps;
+			if (div)
+				win->videomode.pixclock =
+					(u32)div64_u64(1000000000000ULL, div);
+		}
 		fb_videomode_to_var(&fbinfo->var, &win->videomode);
 	}
 

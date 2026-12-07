@@ -235,6 +235,9 @@ struct panel_device {
 	u32 oc_te_frames;
 	u32 oc_te_rate_millihz;
 	u32 oc_auto_revert_sec;
+	u8 oc_f2_b3;
+	u8 oc_f2_b6;
+	u32 oc_target_fps;
 	char oc_mode_name[32];
 	char oc_last_cmd[96];
 	bool oc_f2_saved;

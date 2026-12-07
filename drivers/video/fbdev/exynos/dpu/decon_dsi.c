@@ -624,13 +624,26 @@ EXPORT_SYMBOL(decon_oc_get_te_millihz);
 void decon_oc_set_target_fps(u32 fps)
 {
 	struct decon_device *decon = get_decon_drvdata(0);
+	struct decon_lcd *lcd;
 
 	if (!decon || fps < 24 || fps > 120)
 		return;
 
 	decon->oc_target_fps = fps;
-	if (decon->lcd_info)
-		decon->lcd_info->fps = fps;
+	lcd = decon->lcd_info;
+	if (lcd) {
+		lcd->fps = fps;
+		if (decon->win[decon->dt.dft_win] &&
+		    decon->win[decon->dt.dft_win]->fbinfo) {
+			u64 htotal = (u64)lcd->xres + lcd->hbp + lcd->hfp + lcd->hsa;
+			u64 vtotal = (u64)lcd->yres + lcd->vbp + lcd->vfp + lcd->vsa;
+			u64 div = htotal * vtotal * fps;
+
+			if (div)
+				decon->win[decon->dt.dft_win]->fbinfo->var.pixclock =
+					(u32)div64_u64(1000000000000ULL, div);
+		}
+	}
 }
 EXPORT_SYMBOL(decon_oc_set_target_fps);
 
@@ -694,7 +707,7 @@ static ssize_t decon_show_refresh_diag(struct device *dev,
 	unsigned long flags;
 	u32 avg_mhz, inst_mhz;
 	u64 period_ns, irq_cnt;
-	u32 declared_fps = 0, hs_clk = 0, xres = 0, yres = 0;
+	u32 declared_fps = 0, hs_clk = 0, xres = 0, yres = 0, pixclk = 0;
 
 	if (!decon)
 		return -ENODEV;
@@ -712,17 +725,20 @@ static ssize_t decon_show_refresh_diag(struct device *dev,
 		xres = decon->lcd_info->xres;
 		yres = decon->lcd_info->yres;
 	}
+	if (decon->win[decon->dt.dft_win] &&
+	    decon->win[decon->dt.dft_win]->fbinfo)
+		pixclk = decon->win[decon->dt.dft_win]->fbinfo->var.pixclock;
 
 	return scnprintf(buf, PAGE_SIZE,
 		"te_avg=%u.%03uHz te_inst=%u.%03uHz period_ns=%llu te_irqs=%llu "
-		"te_irq_en=%d target_fps=%u declared_fps=%u hs_clk=%uMHz res=%ux%u\n",
+		"te_irq_en=%d target_fps=%u declared_fps=%u pixclock=%u hs_clk=%uMHz res=%ux%u\n",
 		avg_mhz / 1000U, avg_mhz % 1000U,
 		inst_mhz / 1000U, inst_mhz % 1000U,
 		(unsigned long long)period_ns,
 		(unsigned long long)irq_cnt,
 		decon->eint_status,
 		decon->oc_target_fps ? decon->oc_target_fps : declared_fps,
-		declared_fps, hs_clk, xres, yres);
+		declared_fps, pixclk, hs_clk, xres, yres);
 }
 static DEVICE_ATTR(refresh_diag, S_IRUGO, decon_show_refresh_diag, NULL);
 
