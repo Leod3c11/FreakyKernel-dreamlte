@@ -243,9 +243,9 @@ static void panel_oc_revert_work_fn(struct work_struct *work)
 
 	mutex_lock(&panel->op_lock);
 	if (panel->state.cur_state == PANEL_STATE_NORMAL &&
-	    !strcmp(panel->oc_mode_name, "custom")) {
-		panel_info("PANEL:INFO:%s:auto-reverting custom cmd to stock 60Hz\n",
-			__func__);
+	    strcmp(panel->oc_mode_name, "stock") != 0) {
+		panel_info("PANEL:INFO:%s:auto-reverting mode '%s' to stock 60Hz\n",
+			__func__, panel->oc_mode_name);
 		panel_oc_restore_stock_locked(panel);
 	}
 	mutex_unlock(&panel->op_lock);
@@ -298,14 +298,14 @@ static ssize_t oc_refresh_sel_show(struct device *dev,
 
 	return scnprintf(buf, PAGE_SIZE,
 		"panel=%02X%02X%02X mode=%s F2[3]=0x%02X F2[6]=0x%02X selector=0x%02X "
-		"te_avg=%u.%03uHz te_inst=%u.%03uHz auto_revert=%us\n",
+		"te_avg=%u.%03uHz te_inst=%u.%03uHz auto_revert=%us persist=%u\n",
 		panel->panel_data.id[0], panel->panel_data.id[1],
 		panel->panel_data.id[2], panel->oc_mode_name,
 		panel->oc_f2_b3, panel->oc_f2_b6,
 		panel->oc_refresh_selector,
 		avg_mhz / 1000U, avg_mhz % 1000U,
 		inst_mhz / 1000U, inst_mhz % 1000U,
-		panel->oc_auto_revert_sec);
+		panel->oc_auto_revert_sec, panel->oc_persist_on_wake ? 1U : 0U);
 }
 
 static ssize_t oc_refresh_sel_store(struct device *dev,
@@ -359,14 +359,14 @@ static ssize_t oc_refresh_mode_show(struct device *dev,
 
 	return scnprintf(buf, PAGE_SIZE,
 		"panel=%02X%02X%02X mode=%s F2[3]=0x%02X F2[6]=0x%02X target_fps=%u "
-		"te_avg=%u.%03uHz te_inst=%u.%03uHz auto_revert_sec=%u\n"
-		"presets: 60 stock 72 75 84 90 92\n",
+		"te_avg=%u.%03uHz te_inst=%u.%03uHz auto_revert_sec=%u persist=%u\n"
+		"presets: 60 stock 64 66 69 72 75 84 90 92\n",
 		panel->panel_data.id[0], panel->panel_data.id[1],
 		panel->panel_data.id[2], panel->oc_mode_name,
 		panel->oc_f2_b3, panel->oc_f2_b6, panel->oc_target_fps,
 		avg_mhz / 1000U, avg_mhz % 1000U,
 		inst_mhz / 1000U, inst_mhz % 1000U,
-		panel->oc_auto_revert_sec);
+		panel->oc_auto_revert_sec, panel->oc_persist_on_wake ? 1U : 0U);
 }
 
 static ssize_t oc_refresh_mode_store(struct device *dev,
@@ -387,8 +387,17 @@ static ssize_t oc_refresh_mode_store(struct device *dev,
 	mutex_lock(&panel->op_lock);
 	cancel_delayed_work(&panel->oc_revert_work);
 
-	if (!strcmp(mode, "stock") || !strcmp(mode, "60"))
+	if (!strcmp(mode, "stock") || !strcmp(mode, "60")) {
 		ret = panel_oc_restore_stock_locked(panel);
+		goto out_unlock;
+	}
+
+	if (!strcmp(mode, "64"))
+		ret = panel_oc_apply_f2_locked(panel, 0x9C, 0x72, 64, "64");
+	else if (!strcmp(mode, "66"))
+		ret = panel_oc_apply_f2_locked(panel, 0x9B, 0x72, 66, "66");
+	else if (!strcmp(mode, "69"))
+		ret = panel_oc_apply_f2_locked(panel, 0x9A, 0x72, 69, "69");
 	else if (!strcmp(mode, "72"))
 		ret = panel_oc_apply_f2_locked(panel, 0x98, 0x72, 72, "72");
 	else if (!strcmp(mode, "75"))
@@ -400,11 +409,44 @@ static ssize_t oc_refresh_mode_store(struct device *dev,
 	else if (!strcmp(mode, "92"))
 		ret = panel_oc_apply_f2_locked(panel, 0x94, 0x72, 92, "92");
 
+	if (!ret)
+		panel_oc_arm_revert(panel);
+
+out_unlock:
 	mutex_unlock(&panel->op_lock);
 	return ret ? ret : count;
 }
 static DEVICE_ATTR(oc_refresh_mode, S_IRUGO | S_IWUSR,
 		oc_refresh_mode_show, oc_refresh_mode_store);
+
+static ssize_t oc_persist_on_wake_show(struct device *dev,
+		struct device_attribute *attr, char *buf)
+{
+	struct panel_device *panel = dev_get_drvdata(dev);
+
+	if (!panel)
+		return -ENODEV;
+
+	return scnprintf(buf, PAGE_SIZE, "%u\n",
+		panel->oc_persist_on_wake ? 1U : 0U);
+}
+
+static ssize_t oc_persist_on_wake_store(struct device *dev,
+		struct device_attribute *attr, const char *buf, size_t count)
+{
+	struct panel_device *panel = dev_get_drvdata(dev);
+	unsigned int val;
+
+	if (!panel)
+		return -ENODEV;
+	if (kstrtouint(buf, 0, &val) || val > 1)
+		return -EINVAL;
+
+	panel->oc_persist_on_wake = (val != 0);
+	return count;
+}
+static DEVICE_ATTR(oc_persist_on_wake, S_IRUGO | S_IWUSR,
+		oc_persist_on_wake_show, oc_persist_on_wake_store);
 
 static ssize_t oc_auto_revert_sec_show(struct device *dev,
 		struct device_attribute *attr, char *buf)
@@ -1252,30 +1294,26 @@ int panel_probe(struct panel_device *panel)
 		return -ENODEV;
 	}
 
-	/* EXYNOS8895-S6E3HA6-DISPLAY-OC-90HZ */
+	/* EXYNOS8895-S6E3HA6-DISPLAY-OC-90HZ: safe stock 60Hz at boot */
 	INIT_DELAYED_WORK(&panel->oc_revert_work, panel_oc_revert_work_fn);
-	panel->oc_auto_revert_sec = 15;
-	panel->oc_f2_b3 = 0x94;
-	panel->oc_f2_b6 = 0x7B;
-	panel->oc_target_fps = 90;
-	strlcpy(panel->oc_mode_name, "90", sizeof(panel->oc_mode_name));
+	panel->oc_auto_revert_sec = 10;
+	panel->oc_persist_on_wake = false;
+	panel->oc_f2_b3 = 0x9F;
+	panel->oc_f2_b6 = 0x72;
+	panel->oc_target_fps = 60;
+	strlcpy(panel->oc_mode_name, "stock", sizeof(panel->oc_mode_name));
 	if (device_create_file(&panel->lcd->dev, &dev_attr_oc_refresh_sel))
 		panel_err("PANEL:ERR:%s:failed to create oc_refresh_sel\n", __func__);
 	if (device_create_file(&panel->lcd->dev, &dev_attr_oc_refresh_mode))
 		panel_err("PANEL:ERR:%s:failed to create oc_refresh_mode\n", __func__);
 	if (device_create_file(&panel->lcd->dev, &dev_attr_oc_auto_revert_sec))
 		panel_err("PANEL:ERR:%s:failed to create oc_auto_revert_sec\n", __func__);
+	if (device_create_file(&panel->lcd->dev, &dev_attr_oc_persist_on_wake))
+		panel_err("PANEL:ERR:%s:failed to create oc_persist_on_wake\n", __func__);
 	if (device_create_file(&panel->lcd->dev, &dev_attr_oc_ddic_dump))
 		panel_err("PANEL:ERR:%s:failed to create oc_ddic_dump\n", __func__);
 	if (device_create_file(&panel->lcd->dev, &dev_attr_oc_ddic_cmd))
 		panel_err("PANEL:ERR:%s:failed to create oc_ddic_cmd\n", __func__);
-	if (panel->state.cur_state == PANEL_STATE_NORMAL) {
-		mutex_lock(&panel->op_lock);
-		panel_oc_apply_f2_locked(panel, panel->oc_f2_b3,
-				panel->oc_f2_b6, panel->oc_target_fps,
-				panel->oc_mode_name);
-		mutex_unlock(&panel->op_lock);
-	}
 
 	ret = mdnie_probe(panel, info->mdnie_tune);
 	if (unlikely(ret)) {
@@ -1485,17 +1523,21 @@ retry_sleep_out:
 	}
 	state->cur_state = PANEL_STATE_NORMAL;
 	panel->ktime_panel_on = ktime_get();
-	/* EXYNOS8895-S6E3HA6-DISPLAY-OC-90HZ: re-apply active preset on wake */
+	/* EXYNOS8895-S6E3HA6-DISPLAY-OC-90HZ: stock on wake unless oc_persist_on_wake=1 */
 	cancel_delayed_work(&panel->oc_revert_work);
 	panel->oc_refresh_selector = 0x00;
-	if (panel->oc_f2_b3 && (panel->oc_f2_b3 != 0x9F || panel->oc_f2_b6 != 0x72)) {
+	if (panel->oc_persist_on_wake && panel->oc_f2_b3 &&
+	    (panel->oc_f2_b3 != 0x9F || panel->oc_f2_b6 != 0x72)) {
 		mutex_lock(&panel->op_lock);
 		panel_oc_apply_f2_locked(panel, panel->oc_f2_b3,
 				panel->oc_f2_b6 ? panel->oc_f2_b6 : 0x72,
-				panel->oc_target_fps ? panel->oc_target_fps : 90,
-				panel->oc_mode_name[0] ? panel->oc_mode_name : "90");
+				panel->oc_target_fps ? panel->oc_target_fps : 60,
+				panel->oc_mode_name[0] ? panel->oc_mode_name : "custom");
 		mutex_unlock(&panel->op_lock);
 	} else {
+		panel->oc_f2_b3 = 0x9F;
+		panel->oc_f2_b6 = 0x72;
+		panel->oc_target_fps = 60;
 		strlcpy(panel->oc_mode_name, "stock", sizeof(panel->oc_mode_name));
 		decon_oc_set_target_fps(60);
 		panel_oc_reset_meters(panel);
@@ -2264,11 +2306,6 @@ static int panel_parse_lcd_info(struct panel_device *panel)
 	panel_dbg("LCD size: width(%d), height(%d)\n", res[0], res[1]);
 
 	of_property_read_u32(node, "timing,refresh", &panel_info->fps);
-	if (panel_info->ldi_name && !strcmp(panel_info->ldi_name, "s6e3ha6") &&
-	    panel_info->fps == 60) {
-		panel_info->fps = 90;
-		panel_info("PANEL:INFO:S6E3HA6 native 90Hz boot timing enabled\n");
-	}
 	panel_dbg("PANEL:DBG:LCD refresh rate(%d)\n", panel_info->fps);
 
 	of_property_read_u32_array(node, "timing,h-porch", res, 3);
